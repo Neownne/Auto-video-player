@@ -1151,7 +1151,7 @@
   /* ================= 悬浮面板（Shadow DOM，免疫页面CSS与CSP内联样式限制） ================= */
   const PANEL_CSS = `
     .box { position: fixed; right: 12px; bottom: 12px; z-index: 2147483647;
-      background: rgba(20, 20, 30, 0.94) color: #dfe6ee;
+      background: rgba(20, 20, 30, 0.94); color: #dfe6ee;
       font: 12px/1.6 Menlo, Consolas, monospace;
       padding: 10px 12px; border-radius: 8px; min-width: 270px;
       box-shadow: 0 2px 12px rgba(0,0,0,.5); }
