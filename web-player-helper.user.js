@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网页播放助手
 // @namespace    local-web-helper
-// @version      0.7.13
+// @version      0.7.14
 // @description  网页视频播放辅助：自动播放、倍速控制、多窗口管理、进度跟踪。
 // @author       local
 // @match        *://*.u.ccb.com/*
@@ -65,7 +65,7 @@
     autoStopOnTarget: true,     // 两类学时都达标才全局停止；单边达标只停该类的开窗名额
   };
 
-  const VERSION = '0.7.13'; // 改版本号时头部 @version 也要一起改（两处保持一致）
+  const VERSION = '0.7.14'; // 改版本号时头部 @version 也要一起改（两处保持一致）
   const API = 'https://api.u.ccb.com';
 
   /* ================= 持久化状态 ================= */
@@ -649,6 +649,14 @@
     setRunning(true);
     // 双轨感知：先刷新学时快照再决定刷哪类（修复：此前只看当前页面，自学达标后仍开自学课）
     await fetchPlatformHours();
+    // 快照不可用时宁可不刷也不错刷：清过localStorage/接口异常时 gapZ 会误判为"自学未满"，
+    // 导致全队刷错赛道（实测一晚+24.5自学、集中零增长的血案）
+    if (!platform) {
+      wins.forEach(w => { try { w.close(); } catch (e) {} });
+      log('学时快照读取失败（接口异常或存储被清空），中止多开。请刷新页面等面板显示学时后重试');
+      opening = false;
+      return;
+    }
     const tabsNow = registry();
     const tZ = (platform && platform.tZixue) || CFG.targetHours;
     const tJ = (platform && platform.tJizhong) || CFG.targetJizhong;
@@ -786,6 +794,7 @@
     if (lock && lock.tabId !== tabId && now - lock.ts < 10000) return;
     store.set('replenishLock', { tabId, ts: now });
     // 自学已达标就不再开课程窗口；未达标时按缺口比例分配窗口数
+    if (!platform) return; // 快照不可用时不补给（误判"自学未满"会错刷整晚）
     const tZ = (platform && platform.tZixue) || CFG.targetHours;
     if (estZixueTotal(tabs) >= tZ) return;
     if (countWorkersByKind(tabs, 'zx') >= allocShare('zx')) return;
@@ -1142,7 +1151,7 @@
   /* ================= 悬浮面板（Shadow DOM，免疫页面CSS与CSP内联样式限制） ================= */
   const PANEL_CSS = `
     .box { position: fixed; right: 12px; bottom: 12px; z-index: 2147483647;
-      background: rgba(20, 20, 30, 0.94); color: #dfe6ee;
+      background: rgba(20, 20, 30, 0.94) color: #dfe6ee;
       font: 12px/1.6 Menlo, Consolas, monospace;
       padding: 10px 12px; border-radius: 8px; min-width: 270px;
       box-shadow: 0 2px 12px rgba(0,0,0,.5); }
