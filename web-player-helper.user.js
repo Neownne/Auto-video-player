@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网页播放助手
 // @namespace    local-web-helper
-// @version      0.7.15
+// @version      0.8.0
 // @description  网页视频播放辅助：自动播放、倍速控制、多窗口管理、进度跟踪。
 // @author       local
 // @match        *://*.u.ccb.com/*
@@ -65,7 +65,7 @@
     autoStopOnTarget: true,     // 两类学时都达标才全局停止；单边达标只停该类的开窗名额
   };
 
-  const VERSION = '0.7.15'; // 改版本号时头部 @version 也要一起改（两处保持一致）
+  const VERSION = '0.8.0'; // 改版本号时头部 @version 也要一起改（两处保持一致）
   const API = 'https://api.u.ccb.com';
 
   /* ================= 持久化状态 ================= */
@@ -426,13 +426,20 @@
                    mins: c.standardStudyHours || 0, progress: c.progress || 0 }))
       .filter(c => c.hours > 0 && c.mins > 0);
   }
-  // 标记课程属于集中培训（窗口播完结算时记入集中培训学时）
-  function markJz(ids) {
+  // 标记课程属于集中培训，并记住它来自哪个班（多班并行时换课要靠 wsMap 找对队列，否则串班）
+  function markJz(ids, wsId) {
     const m = store.get('kindMap', {});
     ids.forEach(id => { m[id] = 'jz'; });
     const keys = Object.keys(m);
     if (keys.length > 300) delete m[keys[0]];
     store.set('kindMap', m);
+    if (wsId) {
+      const w = store.get('wsMap', {});
+      ids.forEach(id => { w[id] = wsId; });
+      const wk = Object.keys(w);
+      if (wk.length > 300) delete w[wk[0]];
+      store.set('wsMap', w);
+    }
   }
 
   // 专题班队列缓存（每班一份，60秒新鲜度，进度随刷在变）
@@ -457,9 +464,11 @@
     return item;
   }
 
-  // 自学已达标时的自动选班：优先已报名且有剩余课程的班（含"我的"列表，公开列表可能漏已报名的班）；
-  // 都没有则挑公开列表里有课的班先报名再刷
-  async function pickWorkshopQueue() {
+  // 自学已达标时的自动选班：返回最多 k 个班（多班并行：单班尾部课程少于窗口数时第二班补位）
+  // 优先已报名且有剩余课程的班（含"我的"列表，公开列表可能漏已报名的班）；都没有则挑公开列表里有课的班先报名再刷
+  async function pickWorkshopQueues(k) {
+    const picks = [];
+    const seen = new Set();
     const remainOf = d => {
       const locks = lockedSigs(registry());
       const r = wsCourses(d).filter(c => c.progress < 100 &&
@@ -468,6 +477,7 @@
       r.sort((a, b) => (b.hours * 60 / b.mins) - (a.hours * 60 / a.mins));
       return r;
     };
+    const add = hit => { if (hit && !seen.has(hit.wsId)) { seen.add(hit.wsId); picks.push(hit); } };
     // 已报名的班探测：users视角成功=已报名，有真实进度且无需再报名
     const tryRegistered = async w => {
       let d = null;
@@ -483,20 +493,22 @@
     const j = await apiGet('/v1/workshop/workshops/home?limit=50&offset=0&orderby=praise&direction=DESC&collegeId=&departmentId=&key=&tagId=&status=1');
     const list = (j && j.datas) || [];
     for (const w of list) {
-      const hit = await tryRegistered(w);
-      if (hit) return hit;
+      if (picks.length >= k) return picks;
+      add(await tryRegistered(w));
     }
     // ② "我的"列表（已报名的班可能不在公开列表）
     try {
       const mj = await apiGet('/v1/workshop/users/workshops?limit=50&offset=0');
       const mine = (mj && (mj.datas || (mj.data && mj.data.datas) || mj.data)) || [];
       for (const w of mine) {
-        const hit = await tryRegistered(w);
-        if (hit) return hit;
+        if (picks.length >= k) return picks;
+        add(await tryRegistered(w));
       }
     } catch (e) { log('我的专题班列表拉取失败: ' + e.message); }
     // ③ 公开列表里未报名的班：先确认有课再报名（不产生无谓报名记录），报名后取真实进度
     for (const w of list) {
+      if (picks.length >= k) return picks;
+      if (seen.has(w.id)) continue;
       let pub;
       try { pub = await apiGet('/v1/workshop/workshops/' + w.id); } catch (e) { continue; }
       pub = pub && (pub.data || pub);
@@ -511,9 +523,9 @@
       } catch (e) { d = null; }
       if (!d || !d.contentList) continue; // 报名未生效，跳过
       const remain = remainOf(d);
-      if (remain.length) return { wsId: w.id, name: d.name || w.name || '', items: remain };
+      if (remain.length) add({ wsId: w.id, name: d.name || w.name || '', items: remain });
     }
-    return null;
+    return picks;
   }
 
   let wsEnrollAt = 0, wsAdvanceAt = 0, wsOpenAt = 0;
@@ -565,7 +577,7 @@
     popWsQueue(wsId).then(item => {
       if (!item) return;
       if (countWorkersByKind(registry(), 'jz') >= allocShare('jz')) return;
-      markJz([item.id]);       // 先标记集中培训（预占在pop内部已按jz记账，markJz兜底kindMap）
+      markJz([item.id], wsId); // 先标记集中培训+所属班级（预占在pop内部已按jz记账，这里兜底kindMap/wsMap）
       const w = window.open('https://u.ccb.com/course/#/detail/' + item.id, '_blank');
       if (w) log('集中培训开窗：' + item.title.slice(0, 14) + '（' + item.hours + '学时/' + item.mins + '分钟）');
     }).catch(() => {}).finally(() => { replenishInFlight = false; });
@@ -668,12 +680,22 @@
       opening = false;
       return;
     }
+    // 对称闸门：专题班页点"多开本班"但集中已达标 → 拒开集中窗口（还差自学就引导去课程中心）
+    if (wsMode && gapJ <= 0) {
+      wins.forEach(w => { try { w.close(); } catch (e) {} });
+      log(gapZ > 0
+        ? '集中培训已达标，本班多开已取消（还差自学 ' + gapZ.toFixed(1) + ' 学时，请到课程中心页点多开刷自学）'
+        : '两类均已达标，无需刷课');
+      opening = false;
+      return;
+    }
     // 自学已达标、集中未达标、不在专题班页：自动转专题班模式（集中培训）
     const autoWs = !wsMode && gapZ <= 0 && gapJ > 0;
     const jzMode = wsMode || autoWs;
     log('已开 ' + wins.length + ' 个窗口，' +
         (wsMode ? '正在分配本班课程…' : autoWs ? '自学已达标，自动挑选专题班（集中培训）…' : '正在分配课程…'));
-    // 统一返回 {wsId, items}；autoWs 找不到可刷的班返回 null。getWsQueue 可能返回空队列，但不会返回 null
+    // 统一返回 {wsId, items}（单班）或 {picks:[{wsId,name,items},...]}（autoWs 多班并行）；
+    // autoWs 找不到可刷的班返回 null。getWsQueue 可能返回空队列，但不会返回 null
     const queuePromise = wsMode
       ? getWsQueue(wsId).then(q => ({ wsId: wsId, items: q.items
           .filter(c => !doneIds.includes(c.id) && !doneSigs.includes('id:' + c.id))
@@ -684,11 +706,10 @@
             ? getWsQueue(wsId).then(q => ({ wsId: wsId, items: q.items
                 .filter(c => !doneIds.includes(c.id) && !doneSigs.includes('id:' + c.id) && c.progress < 100)
                 .map(c => ({ id: c.id, title: c.title, hours: c.hours, mins: c.mins })) }))
-            : pickWorkshopQueue().then(picked => {
-                if (!picked) return null;
-                store.set('lastWsId', picked.wsId); // 脚本窗口换课靠它找专题班队列
-                log('选中专题班：《' + picked.name.slice(0, 18) + '》（可刷 ' + picked.items.length + ' 门）');
-                return { wsId: picked.wsId, items: picked.items };
+            : pickWorkshopQueues(2).then(picks => {
+                if (!picks.length) return null;
+                log('选中专题班：' + picks.map(p => '《' + p.name.slice(0, 12) + '》（可刷 ' + p.items.length + ' 门）').join(' + '));
+                return { picks: picks };
               }))
         : fetchCourseQueue(wins.length).then(items => ({ wsId: null, items: items }));
     queuePromise
@@ -698,40 +719,46 @@
           log('没有可刷的专题班（可能已全部刷完），剩余集中培训差额需参加直播/课程包（暂未支持）');
           return;
         }
-        if (jzMode && pack.wsId) store.set('lastWsId', pack.wsId); // 脚本窗口换课/链式取课靠它找专题班队列（wsMode/autoWs直接取班/autoWs选班 三条路都覆盖）
-        const queue = pack.items;
-        // autoWs 没有现成调度页：第一个窗口去专题班详情页当调度员（报名/换班/补窗闭环），其余窗口分课
-        let courseWins = wins;
+        // 统一展开为班级数组：wsMode/直接取班是单班，autoWs 可能双班并行
+        const classes = pack.picks || [{ wsId: pack.wsId, name: '', items: pack.items }];
+        // 记账标记 + 换课路由：每门课记 jz 且记它来自哪个班（wsMap），多班并行也不串班
+        if (jzMode) classes.forEach(c => { if (c.wsId) markJz(c.items.map(x => x.id), c.wsId); });
+        if (jzMode && classes[0].wsId) store.set('lastWsId', classes[0].wsId); // 兜底默认；精确路由靠 wsMap
+        // autoWs 没有现成调度页：每个选中的班配一个窗口当调度员（报名/换班/补窗闭环，共享全局名额上限互不超开），别关它们
+        const wsUrl = id => 'https://u.ccb.com/workshop/#/detail?id=' + id;
+        let wi = 0;
         if (autoWs) {
-          try { wins[0].location.href = 'https://u.ccb.com/workshop/#/detail?id=' + pack.wsId; } catch (e) {}
-          courseWins = wins.slice(1);
-          log('窗口1设为专题班调度页（自动报名/换班/补窗），别关它；其余窗口分课');
+          for (const c of classes) {
+            if (wi < wins.length) { try { wins[wi].location.href = wsUrl(c.wsId); } catch (e) {} wi++; }
+          }
+          log('调度页×' + Math.min(classes.length, wins.length) + '（自动报名/换班/补窗），别关；其余窗口分课');
         }
-        if (queue.length === 0) {
-          log(jzMode ? '本班课程已刷完，多余窗口改开调度页' : '队列为空：空白窗口改开列表页自选课');
-        } else if (queue.length < courseWins.length) {
-          log('可用课程只有 ' + queue.length + ' 门，多余窗口' + (jzMode ? '改开调度页' : '改开列表页自选课'));
+        const courseWins = wins.slice(wi);
+        // 课程按班依次铺平分配：A班分完分B班（每门课已带 wsId 记账，窗口刷完回本班换课）
+        const flat = [];
+        classes.forEach(c => c.items.forEach(x => flat.push(x)));
+        if (!flat.length) {
+          log(jzMode ? '所选班级课程已刷完，多余窗口在调度页待命' : '队列为空：空白窗口改开列表页自选课');
+        } else if (flat.length < courseWins.length) {
+          log('可刷课程共 ' + flat.length + ' 门，多余窗口' + (jzMode ? '在调度页待命' : '改开列表页自选课'));
         }
-        if (jzMode) markJz(queue.map(c => c.id)); // 本班课程记为集中培训
         courseWins.forEach((w, i) => {
           try {
-            if (queue[i]) {
-              reserveCourse(queue[i].id); // 立刻预占，防重复分配
-              w.location.href = 'https://u.ccb.com/course/#/detail/' + queue[i].id;
+            if (flat[i]) {
+              reserveCourse(flat[i].id); // 立刻预占，防重复分配
+              w.location.href = 'https://u.ccb.com/course/#/detail/' + flat[i].id;
             } else {
               // 不再关窗：自学去列表页DOM选课兜底；集中培训的多余窗口去调度页（去自学列表会白刷自学学时）
-              w.location.href = jzMode
-                ? 'https://u.ccb.com/workshop/#/detail?id=' + pack.wsId
-                : 'https://u.ccb.com/course/#/list/1';
+              w.location.href = jzMode ? wsUrl(classes[0].wsId) : 'https://u.ccb.com/course/#/list/1';
             }
           } catch (e) { /* 窗口可能已被用户关掉 */ }
         });
-        log('分配完成：' + queue.slice(0, courseWins.length)
+        log('分配完成：' + flat.slice(0, courseWins.length)
           .map(c => c.title.slice(0, 12) + '(' + c.hours + '学时/' + c.mins + '分钟)')
           .join('、').slice(0, 90));
         // 队列余量存入缓存，补给员后续直接用（专题班队列由调度页自管）
-        if (!jzMode && queue.length > courseWins.length) {
-          store.set('queue', { items: queue.slice(courseWins.length), ts: Date.now() });
+        if (!jzMode && flat.length > courseWins.length) {
+          store.set('queue', { items: flat.slice(courseWins.length), ts: Date.now() });
         }
       })
       .catch(e => {
@@ -948,7 +975,7 @@
           return;
         }
         // 手动开的集中培训窗口：本页换下一门，留在jz赛道（回列表会漂到自学白刷）
-        if (doneKind === 'jz') { chainNext(doneKind); return; }
+        if (doneKind === 'jz') { chainNext(doneKind, doneId); return; }
         // 手动开的自学窗口：回列表继续刷下一门
         log('返回课程列表…');
         location.hash = '#/list/1';
@@ -957,7 +984,7 @@
         commitCourse();
         lastNavAt = Date.now();
         completedAt = 0;
-        if (doneKind === 'jz') { chainNext(doneKind); return; }
+        if (doneKind === 'jz') { chainNext(doneKind, doneId); return; }
         location.hash = '#/list/1';
       })
       .finally(() => { verifying = false; });
@@ -1026,7 +1053,7 @@
         markDoneOnly();
         lastNavAt = Date.now();
         // 脚本窗口直接换下一门（不关窗，避免闪烁）；jz手动窗口也留集中赛道（回列表会漂到自学白刷）
-        if (window.opener || doneKind === 'jz') { chainNext(doneKind); return; }
+        if (window.opener || doneKind === 'jz') { chainNext(doneKind, curId); return; }
         location.hash = '#/list/1';
         return;
       }
@@ -1051,26 +1078,31 @@
       pending = null;
       sstore.set('pending', null);
       lastNavAt = Date.now();
-      if (window.opener || skipKind === 'jz') { chainNext(skipKind); return; }
+      if (window.opener || skipKind === 'jz') { chainNext(skipKind, curId); return; }
       location.hash = '#/list/1';
     }
   }
 
   // 脚本窗口本页换下一门（jz从专题班队列取、取空关窗；zx从课程中心队列取、取空回列表DOM选课）
   // forceKind：结算/跳过后 pending 已清空，调用方把刚结掉的课程kind传进来，否则jz窗口会漂到zx队列
-  function chainNext(forceKind) {
+  // fromId：刚结掉的课程id——多班并行时靠 wsMap 精确找回"这门课属于哪个班"，不会串班；兜底 lastWsId
+  function chainNext(forceKind, fromId) {
     // 集中培训的课从专题班队列取（记住当前班级id），否则从课程中心队列取
     const kind = forceKind || (pending && pending.kind);
-    // 自学赛道达标闸门：任何残留的自学窗口（前几晚老版本开出来的"僵尸窗口"）到这里收工，
-    // 不再续课——它们链式自生自灭能刷一整晚自学（maybeReplenish的闸门只管新开、管不住已在链上的）
-    if (kind !== 'jz' && platform) {
-      const tZ = platform.tZixue || CFG.targetHours;
-      if (estZixueTotal(registry()) >= tZ) {
-        log('自学已达标，本窗口收工不再续课');
-        closeSelf(); return; // 手动窗口关不掉也只是停在原页，不会再刷
+    // 达标闸门（两条赛道对称）：任一赛道达标，该赛道窗口收工不续课——
+    // 杀链式僵尸窗口：老版本/残留窗口不关就链式刷一整晚（新开窗口的闸门管不住已在链上的）
+    if (platform) {
+      if (kind !== 'jz') {
+        const tZ = platform.tZixue || CFG.targetHours;
+        if (estZixueTotal(registry()) >= tZ) { log('自学已达标，本窗口收工不再续课'); closeSelf(); return; }
+      } else {
+        const tJ = platform.tJizhong || CFG.targetJizhong;
+        if (estJizhongTotal(registry()) >= tJ) { log('集中培训已达标，本窗口收工不再续课'); closeSelf(); return; }
       }
     }
-    const jzId = kind === 'jz' ? store.get('lastWsId', null) : null;
+    const jzId = kind === 'jz'
+      ? ((fromId && store.get('wsMap', {})[fromId]) || store.get('lastWsId', null))
+      : null;
     const pop = jzId ? popWsQueue(jzId) : popQueue();
     pop.then(item => {
       lastNavAt = Date.now();
