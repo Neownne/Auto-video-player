@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网页播放助手
 // @namespace    local-web-helper
-// @version      0.7.14
+// @version      0.7.15
 // @description  网页视频播放辅助：自动播放、倍速控制、多窗口管理、进度跟踪。
 // @author       local
 // @match        *://*.u.ccb.com/*
@@ -65,7 +65,7 @@
     autoStopOnTarget: true,     // 两类学时都达标才全局停止；单边达标只停该类的开窗名额
   };
 
-  const VERSION = '0.7.14'; // 改版本号时头部 @version 也要一起改（两处保持一致）
+  const VERSION = '0.7.15'; // 改版本号时头部 @version 也要一起改（两处保持一致）
   const API = 'https://api.u.ccb.com';
 
   /* ================= 持久化状态 ================= */
@@ -1061,6 +1061,15 @@
   function chainNext(forceKind) {
     // 集中培训的课从专题班队列取（记住当前班级id），否则从课程中心队列取
     const kind = forceKind || (pending && pending.kind);
+    // 自学赛道达标闸门：任何残留的自学窗口（前几晚老版本开出来的"僵尸窗口"）到这里收工，
+    // 不再续课——它们链式自生自灭能刷一整晚自学（maybeReplenish的闸门只管新开、管不住已在链上的）
+    if (kind !== 'jz' && platform) {
+      const tZ = platform.tZixue || CFG.targetHours;
+      if (estZixueTotal(registry()) >= tZ) {
+        log('自学已达标，本窗口收工不再续课');
+        closeSelf(); return; // 手动窗口关不掉也只是停在原页，不会再刷
+      }
+    }
     const jzId = kind === 'jz' ? store.get('lastWsId', null) : null;
     const pop = jzId ? popWsQueue(jzId) : popQueue();
     pop.then(item => {
@@ -1094,6 +1103,12 @@
   function handleList() {
     if (Date.now() - lastNavAt < CFG.navCooldownMs) return;
     if (location.hash !== lastListHash) { lastListHash = location.hash; listWaitSince = 0; }
+
+    // 自学赛道达标闸门：自学已满的窗口在课程中心列表页直接待机，不再选课
+    if (platform) {
+      const tZ = platform.tZixue || CFG.targetHours;
+      if (estZixueTotal(registry()) >= tZ) { goIdle('自学已达标'); return; }
+    }
 
     const scores = $all('.studyScore');
     if (scores.length === 0) {
