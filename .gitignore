@@ -1,0 +1,6 @@
+.DS_Store
+.workbuddy/
+.agents/
+.claude/
+.playwright-mcp/
+skills-lock.json

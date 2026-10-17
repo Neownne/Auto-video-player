@@ -1,25 +1,24 @@
 // ==UserScript==
 // @name         网页播放助手
 // @namespace    local-web-helper
-// @version      0.8.0
-// @description  网页视频播放辅助：自动播放、倍速控制、多窗口管理、进度跟踪。
+// @version      0.9.3
+// @description  网页视频播放辅助：窗口池管理、按剩余课时比例调度、播放看门狗、自动播放、倍速控制。
 // @author       local
 // @match        *://*.u.ccb.com/*
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        none
 // ==/UserScript==
 
 (function () {
   'use strict';
 
-  /* ================= 页面可见性伪装（后台标签播放的关键） ================= */
-  // 播放器/页面JS靠 Page Visibility API 判断标签可见性：后台标签里播放器推迟初始化，
-  // 视频永远卡在加载态（必须手动点亮才开始）。这里把 API 骗成"永远可见"：
-  // 重写 hidden/visibilityState 的 getter，并拦掉 visibilitychange 事件的传播。
-  // 注意两个世界都要写：window（脚本沙箱）+ unsafeWindow（页面主世界，TM隔离世界时改动不可见）；
-  // 播放器在 media-w.u.ccb.com 的 iframe 里，@match 已覆盖——iframe 中只伪装、不跑主逻辑。
-  // 播放仍是真实播放（视频真在走、平台心跳真在报），只是不让页面"知道"自己在后台。
-  (function spoofVisibility(win) {
+  /* ================= 0. 页面可见性伪装（后台标签播放的关键） =================
+   * v0.9.0：@run-at 从 document-idle 提前到 document-start——
+   * 必须在页面自己的 JS 读取 visibilityState 之前就完成伪装，否则播放器
+   * 已在"我在后台"的认知下初始化，事后改 getter 无效（后台卡加载的根因之一）。
+   * 两个世界都要写：window（脚本沙箱）+ unsafeWindow（页面主世界）。
+   * iframe（播放器）中只伪装、不跑主逻辑。播放仍是真实播放，只是不让页面"知道"自己在后台。 */
+  function spoofVisibility(win) {
     try {
       const d = win.document;
       Object.defineProperty(d, 'hidden', { get: () => false, configurable: true });
@@ -27,49 +26,69 @@
       Object.defineProperty(d, 'webkitHidden', { get: () => false, configurable: true });
       d.addEventListener('visibilitychange', e => e.stopImmediatePropagation(), true);
     } catch (e) { /* 某个世界伪装失败不致命 */ }
-  })(window);
-  try { if (typeof unsafeWindow !== 'undefined' && unsafeWindow !== window) {
-    (function spoofVisibility2(win) {
-      try {
-        const d = win.document;
-        Object.defineProperty(d, 'hidden', { get: () => false, configurable: true });
-        Object.defineProperty(d, 'visibilityState', { get: () => 'visible', configurable: true });
-        Object.defineProperty(d, 'webkitHidden', { get: () => false, configurable: true });
-        d.addEventListener('visibilitychange', e => e.stopImmediatePropagation(), true);
-      } catch (e) {}
-    })(unsafeWindow);
-  } } catch (e) {}
+  }
+  spoofVisibility(window);
+  try { if (typeof unsafeWindow !== 'undefined' && unsafeWindow !== window) spoofVisibility(unsafeWindow); } catch (e) {}
   if (window !== window.top) return; // iframe（播放器）里只做可见性伪装，主逻辑只在顶层跑
 
-  /* ================= 配置（按需修改） ================= */
+  /* ================= 1. 配置（按需修改） ================= */
   const CFG = {
+    /* --- 播放 --- */
     tickMs: 1000,               // 主循环节拍
     minRate: 1,                 // 倍速下限
     maxRate: 2,                 // 倍速上限=平台官方上限（再高心跳丢失严重，3x实测单课只记~90%）
     mute: true,                 // 静音播放：避免浏览器自动播放限制，也不打扰你
     completeRatio: 0.995,       // currentTime/duration 达到该比例视为看完
     waitAfterCompleteMs: 8000,  // 播完后等待心跳上报完成再跳转
+
+    /* --- 窗口池 --- */
+    openCount: 5,               // 目标并行窗口数（面板可调，1-10，全局同步）
+    autoReplenish: true,        // 调度员自动补充失效/关闭的窗口
+    replenishMs: 3000,          // 补给基础间隔（毫秒）
+    jitterMs: 2500,             // 补给间隔随机抖动（0~该值），避免多标签同拍开窗互相踩踏
+    lockStaleMs: 180000,        // 心跳/预占锁过期时间（窗口崩溃/关闭后自动回收名额）。
+                               // v0.9.2: 90s→180s。后台标签被浏览器冻结时心跳会中断，
+                               // 实测后台标签心跳间隔已达 6~23 秒，90s 会把活窗口误判成死窗口 → 重复补窗。
+    idleBeatMs: 5000,           // 无课在刷的标签心跳降频为该间隔（v0.9.2）。
+                               // 148 个空闲标签每秒各写一次 localStorage 会直接把浏览器拖垮。
+    reapGraceMs: 30000,         // 新开窗口的免收割宽限期（v0.9.2）：刚开出来还没轮到接课的窗口不参与超编自收割。
+    idleRecycleMs: 300000,      // v0.9.3：满池闲置翻新——脚本窗口连续 5 分钟没课、且工位已满 → 关窗还名额，
+                                // 调度员下一拍补新窗重新拉队列。修"满池空转"：工位全被闲置窗口占着、
+                                // 调度员又被池满闸门挡住，系统死寂（20:25 诊断实测：6/6 工位全闲、0 窗在刷）。
+    recycleGapMs: 120000,       // v0.9.3：全局翻新节流——两批翻新至少隔 2 分钟，多个窗口同时闲置时排队翻新。
+    rescueAfterMs: 60000,       // v0.9.3：搁浅救援——无课标签停在非任务页（被 SPA 弹到错误路由等）超过 1 分钟
+                                // → 导航回课程中心列表页。旧版这种窗口永远不选课、不导航、不关闭。
+    schedLeaseMs: 8000,         // 调度员租约时长（持有者每拍续期，失联后其他标签接管）
+    closeOnComplete: true,      // 脚本开的窗口刷完一门后自动关闭
+
+    /* --- 播放看门狗（卡死自愈，逐级升级） --- */
+    noVideoTimeoutMs: 25000,    // 播放页迟迟无 video 元素 → 重载页面
+    loadTimeoutMs: 30000,       // video 存在但 readyState<2（数据未就绪）超时 → 先重试播放，再重载
+    recoverNudgeMs: 15000,      // 进度停滞该时长 → 第一级恢复：重新 play()
+    stallTimeoutMs: 45000,      // 停滞该时长 → 第二级恢复：微调进度+play；两倍时长 → 重载页面
+    maxReloadsPerCourse: 2,     // 每门课允许页面重载次数，超过则放弃本课程（关窗，调度员补新窗）
+    badCourseMs: 30 * 60000,    // 放弃的课程进黑名单时长（防反复分到同一门坏课）
+
+    /* --- 调度与配额 --- */
+    preferVideoOnly: true,      // 选课队列优先单视频课程（课程包流程复杂，放后面）
+    targetHours: 50,            // 网络自学目标学时（API会返回平台真实目标，自动覆盖）
+    targetJizhong: 90,          // 集中培训目标学时（同上）
+    autoStopOnTarget: true,     // 两类学时都达标才全局停止；单边达标只停该类的名额
+    maxRunMinutes: 0,           // 全局运行总时长上限（分钟），0=不限；超时自动全局停止
+
+    /* --- 其他 --- */
     maxErrors: 10,              // 连续异常次数上限，超过本标签待机
     navCooldownMs: 4000,        // 两次页面跳转/点击的最小间隔，等SPA渲染
     listLoadTimeoutMs: 20000,   // 列表页等待课程卡片渲染的超时时间
     idleRetryMs: 60000,         // 没课可选时，待机多久后重试
-    replenishMs: 3000,          // 自动补给间隔（毫秒）
-    lockStaleMs: 90000,         // 选课锁过期时间（标签页崩溃/关闭后自动释放）
     hoursPollMs: 30000,         // 学时API轮询间隔
-    openCount: 5,               // 一键多开：一次开几个窗口（也是自动补给维持的窗口数）
-    closeOnComplete: true,      // 脚本开的窗口刷完一门后自动关闭
-    autoReplenish: true,        // 空闲标签自动充当"补给员"：窗口数不足时自动开新窗口
-    preferVideoOnly: true,      // 选课队列优先单视频课程（课程包流程复杂，放后面）
-    targetHours: 50,            // 网络自学目标学时（API会返回平台真实目标，自动覆盖）
-    targetJizhong: 90,          // 集中培训目标学时（同上）
-    autoStopOnTarget: true,     // 两类学时都达标才全局停止；单边达标只停该类的开窗名额
   };
 
-  const VERSION = '0.8.0'; // 改版本号时头部 @version 也要一起改（两处保持一致）
+  const VERSION = '0.9.3'; // 改版本号时头部 @version 也要一起改（两处保持一致）
   const API = 'https://api.u.ccb.com';
 
-  /* ================= 持久化状态 ================= */
-  // localStorage：跨标签共享（开关、倍速、已完成记录、标签注册表、平台学时快照）
+  /* ================= 2. 持久化状态 ================= */
+  // localStorage：跨标签共享（开关、倍速、已完成记录、注册表、学时快照）
   const store = {
     get(k, d) {
       try {
@@ -78,8 +97,9 @@
       } catch (e) { return d; }
     },
     set(k, v) { try { localStorage.setItem('ph_' + k, JSON.stringify(v)); } catch (e) {} },
+    del(k) { try { localStorage.removeItem('ph_' + k); } catch (e) {} },
   };
-  // sessionStorage：本标签页私有（进行中的课程、本页统计）
+  // sessionStorage：本标签页私有（进行中的课程、本页统计、重载计数）
   const sstore = {
     get(k, d) {
       try {
@@ -90,24 +110,33 @@
     set(k, v) { try { sessionStorage.setItem('ph_' + k, JSON.stringify(v)); } catch (e) {} },
   };
 
-  // 本标签页ID（用于选课锁和统计归属）。
-  // 注意：sessionStorage会被window.open复制给子窗口——脚本开的窗口必须重新生成tabId，
-  // 否则所有窗口共享同一ID，注册表互相覆盖（锁失效、统计错乱、补给误判）
-  let tabId;
-  if (window.opener) {
-    tabId = Math.random().toString(36).slice(2, 6);
+  /* ---- 2.1 标签身份（窗口池的基石） ----
+   * v0.9.0 修复两类身份冲突：
+   * ① window.open 的子窗口会复制父窗口 sessionStorage → 必须重新生成 tabId（v0.6.3 已修）；
+   * ② 用户手动"复制标签页"同样复制 sessionStorage、但 window.opener 为 null（旧版漏网）——
+   *    用 bootId 检测：每次页面加载生成新 bootId，若注册表里同 tabId 的条目
+   *    心跳新鲜且 bootId 不同，说明是复制出来的另一个标签 → 重新生成 tabId。 */
+  const bootId = Math.random().toString(36).slice(2, 10);
+  let tabId = window.opener ? null : sstore.get('tabId', null);
+  if (tabId) {
+    const ent = store.get('tab_' + tabId, null);
+    if (ent && ent.bootId && ent.bootId !== bootId && Date.now() - (ent.ts || 0) < CFG.lockStaleMs) {
+      tabId = null; // 复制标签冲突，另起身份
+    }
+  }
+  if (!tabId) {
+    tabId = Math.random().toString(36).slice(2, 6) + Math.random().toString(36).slice(2, 4);
     sstore.set('tabId', tabId);
-    sstore.set('pending', null);                        // 继承来的pending是别人的，清掉
-    sstore.set('stats', { courses: 0, zHours: 0, jHours: 0 }); // 统计同样不继承
+  }
+  if (window.opener) { // 脚本开的窗口：继承来的 pending/统计是别人的，清掉
+    sstore.set('pending', null);
+    sstore.set('stats', { courses: 0, zHours: 0, jHours: 0 });
     sstore.set('statsEpoch', 0);
-  } else {
-    tabId = sstore.get('tabId', null);
-    if (!tabId) { tabId = Math.random().toString(36).slice(2, 6); sstore.set('tabId', tabId); }
   }
 
-  // 旧存储键迁移（ccbh_ → ph_），迁移后旧键删除
+  // 旧存储键迁移（ccbh_ → ph_），并清理 v0.8.x 的共享注册表对象（v0.9.0 改独立键）
   try {
-    ['running', 'rate', 'doneIds', 'doneSigs', 'platform', 'tabs'].forEach(k => {
+    ['running', 'rate', 'doneIds', 'doneSigs', 'platform'].forEach(k => {
       const old = localStorage.getItem('ccbh_' + k);
       if (old !== null) {
         if (localStorage.getItem('ph_' + k) === null) localStorage.setItem('ph_' + k, old);
@@ -119,23 +148,33 @@
       const old = sessionStorage.getItem('ccbh_' + k);
       if (old !== null) { sessionStorage.setItem('ph_' + k, old); sessionStorage.removeItem('ccbh_' + k); }
     });
+    // v0.8.x 的注册表是单一对象 ph_tabs，多标签并发读写互相覆盖（窗口丢失根因），废弃
+    localStorage.removeItem('ph_tabs');
+    localStorage.removeItem('ph_replenishLock');
   } catch (e) {}
 
   let running  = store.get('running', false);   // 全局开关：任一标签按开始/暂停，全部生效
-  // 加载即夹紧倍速：旧版本可能存过 3x，上限收紧后启动时强制回 2x 以内
   let rate     = Math.min(CFG.maxRate, Math.max(CFG.minRate, store.get('rate', 2)));
-  let openCount = store.get('openCount', CFG.openCount); // 多开窗口数（面板可调，1-10）
+  let openCount = store.get('openCount', CFG.openCount);
   let doneIds  = store.get('doneIds', []);
   let doneSigs = store.get('doneSigs', []);
   let platform = store.get('platform', null);   // 平台学时快照 {jizhong, zixue, tJizhong, tZixue, updatedAt}
-  let stats    = sstore.get('stats', { courses: 0, zHours: 0, jHours: 0 }); // 本标签累计（自学/集中分开计）
+  let stats    = sstore.get('stats', { courses: 0, zHours: 0, jHours: 0 });
   if (stats.hours !== undefined && stats.zHours === undefined) {
     stats = { courses: stats.courses, zHours: stats.hours, jHours: 0 }; // 旧格式迁移
   }
-  let pending  = sstore.get('pending', null);                   // 本标签正在学的课程 {id, hours, sig, kind}
-  let statsEpoch = sstore.get('statsEpoch', 0); // 本标签统计对齐的快照时间
+  let pending  = sstore.get('pending', null);   // 本标签正在学的课程 {id, hours, sig, kind}
+  let statsEpoch = sstore.get('statsEpoch', 0);
 
-  /* ================= 日志 ================= */
+  const bornAt = Date.now();      // 本标签加载时刻（v0.9.2：超编自收割的免割宽限期用）
+  let lastBeatAt = 0;             // 上次心跳时刻（v0.9.2：空闲标签降频心跳用）
+  let lastReapAt = 0;             // 上次超编自收割检查时刻（v0.9.2）
+  let lastReapTryAt = 0;          // 上次实际尝试收工的時刻（v0.9.2：防日志刷屏）
+  let lastIdleWhy = '';           // v0.9.3：最近一次闲置原因（写进心跳/诊断/面板，用户可见）
+  let idleSince = 0;              // v0.9.3：连续无课起始时刻（满池闲置翻新判定用；一有课即清零）
+  let lastRescueAt = 0;           // v0.9.3：上次搁浅救援导航时刻（冷却防循环）
+
+  /* ================= 3. 日志 ================= */
   const logs = [];
   function log(msg) {
     const line = new Date().toLocaleTimeString() + ' [' + tabId + '] ' + msg;
@@ -144,7 +183,7 @@
     console.log('[播放助手][' + tabId + '] ' + msg);
   }
 
-  /* ================= DOM 工具 ================= */
+  /* ================= 4. DOM 工具 ================= */
   const $all = (sel, root) => [...(root || document).querySelectorAll(sel)];
   const text = el => (el && el.textContent ? el.textContent.trim() : '');
   const visible = el => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
@@ -165,11 +204,13 @@
     return h;
   }
 
-  /* ================= API 工具 ================= */
+  /* ================= 5. API 工具 ================= */
+  // 401 → 全局登录失效标记：所有标签停止开窗并在面板提示，重新登录后自动恢复
   const authHeaders = () => ({ token: localStorage.getItem('token') || '', source: '501' });
+  function markAuthDead() { store.set('authDead', Date.now()); }
   async function apiGet(path) {
     const r = await fetch(API + path, { credentials: 'include', headers: authHeaders() });
-    if (r.status === 401) throw new Error('token失效，请刷新页面重新登录');
+    if (r.status === 401) { markAuthDead(); throw new Error('token失效，请刷新页面重新登录'); }
     return r.json();
   }
   async function apiPost(path, body) {
@@ -178,18 +219,19 @@
       headers: Object.assign({ 'content-type': 'application/json;charset=UTF-8' }, authHeaders()),
       body: JSON.stringify(body || {}),
     });
-    if (r.status === 401) throw new Error('token失效，请刷新页面重新登录');
+    if (r.status === 401) { markAuthDead(); throw new Error('token失效，请刷新页面重新登录'); }
     return r.json();
   }
 
-  /* ================= 平台学时（API直读，任意页面可用） ================= */
+  /* ================= 6. 平台学时（API直读，任意页面可用） ================= */
   let lastApiPoll = 0;
-  let apiBroken = false; // API 失败时回退到首页DOM读取
+  let apiBroken = false;
   async function fetchPlatformHours() {
     try {
       const j = await apiGet('/v2/hf/userside/video4Hour/getUserStudyHistoryHomeV2');
       const d = j && j.data;
       if (!d || d.yearOnlDrtn === undefined) return;
+      store.del('authDead'); // 接口通了，登录失效标记解除
       const res = {
         jizhong: d.yearTrDrtn, zixue: d.yearOnlDrtn,
         tJizhong: d.foucusUpToHours || CFG.targetJizhong,
@@ -203,11 +245,12 @@
         log('平台学时：集中培训 ' + res.jizhong + '/' + res.tJizhong +
             ' · 网络自学 ' + res.zixue + '/' + res.tZixue +
             '（还差 ' + (res.tJizhong - res.jizhong).toFixed(2) + ' / ' + (res.tZixue - res.zixue).toFixed(2) + '）');
-        const tabs = registry();
-        // 双目标都达标才全局停止：单边达标只停该类的开窗（见 maybeReplenish/handleWorkshop 的名额门控），不截断另一边
-        if (CFG.autoStopOnTarget && estZixueTotal(tabs) >= res.tZixue && estJizhongTotal(tabs) >= res.tJizhong && running) {
-          log('两类学时均达标（自学 ' + res.tZixue + ' / 集中 ' + res.tJizhong + '），全局停止');
-          setRunning(false);
+        if (CFG.autoStopOnTarget) {
+          const tabs = registry();
+          if (estZixueTotal(tabs) >= res.tZixue && estJizhongTotal(tabs) >= res.tJizhong && running) {
+            log('两类学时均达标（自学 ' + res.tZixue + ' / 集中 ' + res.tJizhong + '），全局停止');
+            setRunning(false);
+          }
         }
       }
     } catch (e) {
@@ -228,17 +271,82 @@
       else if (/网络自学/.test(label)) res.zixue = val;
     }
     if (res.jizhong === undefined && res.zixue === undefined) return;
-    if (platform && Date.now() - platform.updatedAt < 60000) return; // API快照更新，不覆盖
+    if (platform && Date.now() - platform.updatedAt < 60000) return;
     platform = { jizhong: res.jizhong, zixue: res.zixue,
                  tJizhong: CFG.targetJizhong, tZixue: CFG.targetHours, updatedAt: Date.now() };
     store.set('platform', platform);
     log('平台学时(DOM)：集中培训 ' + (res.jizhong ?? '-') + ' / 网络自学 ' + (res.zixue ?? '-'));
   }
 
-  /* ================= 跨标签注册表（选课锁 + 统计汇总） ================= */
-  function registry() { return store.get('tabs', {}); }
+  /* ================= 7. 跨标签注册表（v0.9.0：独立键，消灭读写竞争） =================
+   * v0.8.x 把所有标签的心跳写在同一个 ph_tabs 对象里，每个标签每秒"读-改-写"一次，
+   * 并发时后写者覆盖先写者（lost update）→ 窗口条目被吞 → 窗口数与实际不符。
+   * v0.9.0：每个标签只写自己的键 ph_tab_<id>，读取时聚合所有键——没有共享对象，没有竞争。
+   * 预占锁同理：ph_rsv_<courseId> 一锁一键。过期条目读取时过滤，偶尔物理清理。 */
+  const TAB_PREFIX = 'ph_tab_';
+  const RSV_PREFIX = 'ph_rsv_';
+
+  function eachStored(prefix, fn) {
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (!k || k.indexOf(prefix) !== 0) continue;
+        let v = null;
+        try { v = JSON.parse(localStorage.getItem(k)); } catch (e) { continue; }
+        fn(k.slice(prefix.length), v, k);
+      }
+    } catch (e) {}
+  }
+
+  // 聚合所有存活标签的心跳 {tabId: {sig, kind, zHours, jHours, courses, bootId, ts}}
+  function registry() {
+    const tabs = {};
+    const now = Date.now();
+    eachStored(TAB_PREFIX, (id, v, fullKey) => {
+      if (!v || now - (v.ts || 0) > CFG.lockStaleMs) {
+        // 过期 10 倍时长后物理清理（低频，避免每次都删）
+        if (v && now - (v.ts || 0) > CFG.lockStaleMs * 10) { try { localStorage.removeItem(fullKey); } catch (e) {} }
+        return;
+      }
+      tabs[id] = v;
+    });
+    return tabs;
+  }
+  /* 聚合所有有效预占锁 {courseId: kind}
+   * v0.9.1：区分两态。taken=false 是"已分配、窗口还在加载"（最长 lockStaleMs）；
+   * taken=true 是"窗口已接管该课程"——接管后不立即删锁，而是保留一小段宽限期（RSV_GRACE_MS）。
+   * 原因：窗口删除锁到其他标签看到它的心跳之间有约 1 拍空档，旧版就在这个空档里
+   * 误判"少了一个窗口"并重复补窗（窗口数超标的根因）。 */
+  const RSV_GRACE_MS = 15000;
+  function reservations() {
+    const rsv = {};
+    const now = Date.now();
+    eachStored(RSV_PREFIX, (id, v, fullKey) => {
+      if (!v) return;
+      const age = now - (v.ts || 0);
+      const limit = v.taken ? RSV_GRACE_MS : CFG.lockStaleMs;
+      if (age > limit) {
+        if (age > CFG.lockStaleMs * 10) { try { localStorage.removeItem(fullKey); } catch (e) {} }
+        return;
+      }
+      rsv[id] = v.kind || 'zx';
+    });
+    return rsv;
+  }
+
+  /* 本标签在池子里的角色（v0.9.2）：
+   * 'ctrl'   = 控制台标签：门户页 / 专题班详情页，且当前没有课在刷。它是调度员席位，不占刷课工位。
+   * 'worker' = 工位标签：有课在刷，或停在课程中心列表页/详情页/播放页待机。
+   * 区分原因：池子满闸门按"工位数"判断，若把用户自己的门户页也算成工位，
+   * openCount=5 时第 5 个刷课窗就会被自己的控制台挤掉，永远补不满。 */
+  function pageRole() {
+    if (pending) return 'worker';
+    if (location.pathname.includes('/portal/')) return 'ctrl';
+    if (location.pathname.includes('/workshop/') && /detail/.test(location.hash)) return 'ctrl';
+    return 'worker';
+  }
+
   function heartbeat() {
-    const tabs = registry();
     const now = Date.now();
     // 快照对齐：平台快照更新后，本标签累计清零（平台数字已包含，防重复计数）
     if (platform && platform.updatedAt > statsEpoch) {
@@ -247,24 +355,75 @@
       sstore.set('stats', stats);
       sstore.set('statsEpoch', statsEpoch);
     }
-    tabs[tabId] = {
+    store.set('tab_' + tabId, {
+      bootId: bootId,
       sig: pending ? pending.sig : null,
-      kind: pending ? (pending.kind || 'zx') : null,   // 窗口在刷哪类课（配比分配用）
-      zHours: stats.zHours,
-      jHours: stats.jHours,
-      courses: stats.courses,
+      kind: pending ? (pending.kind || 'zx') : null,
+      role: pageRole(),
+      zHours: stats.zHours, jHours: stats.jHours, courses: stats.courses,
+      // v0.9.3：排障字段——每个标签停在哪个页面、为什么闲置，一眼可见
+      url: location.pathname + location.hash,
+      idleWhy: pending ? null : (lastIdleWhy || null),
+      idleSince: pending ? 0 : (idleSince || 0),
       ts: now,
-    };
-    // 真实接管课程后删除对应预占条目，避免重复计数
-    if (pending && pending.id) delete tabs['rsv_' + pending.id];
-    for (const k of Object.keys(tabs)) {
-      if (k !== tabId && now - (tabs[k].ts || 0) > CFG.lockStaleMs) delete tabs[k];
+    });
+    // 真实接管课程后把预占锁转为 taken（不删）：名额从"预占"平滑过渡到"在刷"，
+    // 期间即使别的标签还没看到本标签的心跳，也不会误判缺窗（配合 countKind 去重）
+    if (pending && pending.id) {
+      store.set('rsv_' + pending.id, { kind: pending.kind || 'zx', ts: now, taken: true });
     }
-    store.set('tabs', tabs);
-    return tabs;
   }
-  function lockedSigs(tabs) {
-    return Object.keys(tabs).filter(k => k !== tabId && tabs[k].sig).map(k => tabs[k].sig);
+  // 预占锁：分配课程时立刻写入，窗口加载的几秒内其他标签不会重复选它
+  function reserve(id, kind) { store.set('rsv_' + id, { kind: kind, ts: Date.now() }); }
+  function unreserve(id) { store.del('rsv_' + id); }
+
+  /* ---- 2.2 在途窗口计数（v0.9.1 修复：多开期间调度员重复补窗） ----
+   * 一键多开时先同步开 N 个空白窗，再异步拉队列分配课程，这中间有数秒空档。
+   * 旧逻辑里调度员看到"池子里只有 0 个窗口"就会反复补给，结果实际窗口数 = 多开数 + 补给数。
+   * 现在开窗瞬间就把在途数写进 localStorage，调度员把它算进池子总量，窗口落地（分配课程）后逐个扣减。
+   * 带 90 秒过期，避免异常中断后残留计数把补给永久卡死。 */
+  function addIncoming(n) {
+    const cur = incomingRaw();
+    store.set('incoming', { n: (cur.n || 0) + n, ts: Date.now() });
+  }
+  function decIncoming() {
+    const cur = incomingRaw();
+    store.set('incoming', { n: Math.max(0, (cur.n || 0) - 1), ts: Date.now() });
+  }
+  function clearIncoming() { store.set('incoming', { n: 0, ts: Date.now() }); }
+  function incomingRaw() {
+    const v = store.get('incoming', { n: 0, ts: 0 });
+    if (!v || Date.now() - (v.ts || 0) > CFG.lockStaleMs) return { n: 0, ts: 0 };
+    return v;
+  }
+  const incomingCount = () => incomingRaw().n || 0;
+  /* 池子当前总量 = 所有存活标签（含空闲的）+ 在途窗口（已开出来但脚本还没加载上的空白页）
+   * v0.9.2 修正（本次最关键的修复）：
+   * 旧版只统计"有课在刷"的标签（countKind），空闲标签（无课、停在列表页待机）不占计数。
+   * 实测后果：148 个标签里 144 个空闲时，账本仍显示 4/6，调度员永远认为缺窗 →
+   * 每完成一课就补一窗，而完成的课又留下一个空闲标签 → 标签数只增不减。
+   * 这正是用户最初报的"窗口越开越多/开窗数与实际不符"的最终形态。
+   * 判定"池子是否已满"必须按真实工位数来——每个活标签都占内存、CPU 和 localStorage 写入。
+   * 控制台标签（role='ctrl'，门户页/专题班详情页且无课）是调度员席位，不占工位；
+   * 否则 openCount=5 时第 5 个刷课窗会被用户自己的门户页挤掉，永远补不满。
+   * 旧版心跳没有 role 字段，按 'worker' 计（保守：多算不漏算）。 */
+  function poolTotal(tabs, rsv) {
+    let n = incomingCount();
+    for (const k of Object.keys(tabs)) if ((tabs[k].role || 'worker') !== 'ctrl') n++;
+    return n;
+  }
+  // 空闲工位标签数：存活、没课在刷、且不是控制台（停在列表页待机的僵尸窗口）
+  const idleTabCount = tabs => {
+    let n = 0;
+    for (const k of Object.keys(tabs)) {
+      if (!tabs[k].sig && (tabs[k].role || 'worker') !== 'ctrl') n++;
+    }
+    return n;
+  };
+
+  function lockedSigs(tabs, rsv) {
+    const sigs = Object.keys(tabs).filter(k => k !== tabId && tabs[k].sig).map(k => tabs[k].sig);
+    return sigs.concat(Object.keys(rsv).map(id => 'id:' + id));
   }
   function totalStats(tabs) {
     let zHours = 0, jHours = 0, courses = 0;
@@ -275,17 +434,128 @@
     }
     return { zHours, jHours, courses, count: Object.keys(tabs).length };
   }
-  // 关窗前自删注册表条目：窗口关闭即释放名额，补给3秒内跟上（不等90秒过期）
-  function closeSelf() {
-    try { const tabs = registry(); delete tabs[tabId]; store.set('tabs', tabs); } catch (e) {}
+  /* 按类型统计窗口数：在刷的（心跳带kind）+ 已预占但窗口尚未上报心跳的。
+   * v0.9.1：同一门课被某标签接管后，其预占锁还留一段宽限期，
+   * 这里用"该课程 id 是否已出现在存活心跳里"去重，避免同一个窗口被算两次。 */
+  function countKind(tabs, rsv, kind) {
+    let n = 0;
+    const liveSigs = new Set();
+    for (const k of Object.keys(tabs)) if (tabs[k].sig) liveSigs.add(tabs[k].sig);
+    for (const k of Object.keys(tabs)) if (tabs[k].sig && tabs[k].kind === kind) n++;
+    for (const id of Object.keys(rsv)) if (rsv[id] === kind && !liveSigs.has('id:' + id)) n++;
+    return n;
+  }
+  // 关窗前自删注册表条目与预占锁：窗口关闭即释放名额，调度员下一拍就能补窗
+  function closeSelf(releaseId) {
+    store.del('tab_' + tabId);
+    if (releaseId || (pending && pending.id)) store.del('rsv_' + (releaseId || pending.id));
     try { window.close(); } catch (e) {}
+  }
+
+  /* ---- 超编自收割 + 满池闲置翻新（v0.9.2 / v0.9.3）----
+   * 空闲标签在旧版里永远不会自己关掉：
+   *   · handleList 没课可选 → goIdle() 无限待机（每 60 秒重试一次，永远不退出）
+   *   · chainNext 队列空   → 回列表页 → 同上
+   * 配合"空闲标签不计入池子"的旧账本，结果是每完成一课就多留一个僵尸标签。
+   * v0.9.2：脚本开的窗口（window.opener 存在）+ 当前无课 + 加载超过宽限期
+   *      + 存活工位数已超 openCount → 自己收工关窗，把名额还给调度员。
+   * v0.9.3 满池闲置翻新：工位刚好满（= 未超编）但本窗口连续无课超过 idleRecycleMs
+   *      → 同样关窗还名额，调度员下一拍补一个全新窗口重新拉队列。
+   *      这修的是"满池空转"死寂：工位全被闲置窗口占着，调度员的池满闸门又拒绝开窗，
+   *      两边互相等——实测 6/6 工位全闲、0 窗在刷、集中培训几小时不涨。
+   *      翻新后新窗重新走"拉队列→选课→详情页"全流程，队列后来有货就能自愈。
+   * 手动开的窗口（window.opener 为 null）脚本无权关闭，只放行不动作。 */
+  function reapIdleSelf(why) {
+    if (!window.opener) return false;                         // 手动窗口关不掉
+    if (pending) return false;                                // 有课在刷，不是空闲
+    if (Date.now() - bornAt < CFG.reapGraceMs) return false;  // 刚开出来，还没轮到接课
+    const alive = poolTotal(registry(), reservations());
+    const over = alive > openCount;
+    // 满池闲置翻新：池子已满（含刚好等于）且本窗口连续无课超阈值
+    const staleIdle = !over && alive >= openCount &&
+      idleSince && Date.now() - idleSince > CFG.idleRecycleMs;
+    if (!over && !staleIdle) return false;
+    if (staleIdle) {
+      // 全局翻新节流：多个窗口同时闲置时排队翻新，两批之间至少隔 recycleGapMs
+      const last = store.get('lastRecycleAt', 0);
+      if (Date.now() - last < CFG.recycleGapMs) return false;
+      store.set('lastRecycleAt', Date.now());
+    }
+    const now = Date.now();
+    if (now - lastReapTryAt > 30000) {                        // 30 秒节流，防日志刷屏
+      lastReapTryAt = now;
+      if (over) log('池子超编（存活 ' + alive + ' / 上限 ' + openCount + '，' + why + '），本空闲窗口收工');
+      else log('满池闲置 ' + Math.round((now - idleSince) / 1000) + 's（' + why + '），翻新本窗口让名额回池');
+    }
+    closeSelf();
+    return true;
+  }
+  // 池子明细（排障用）：心跳在刷数 + 尚未上报心跳的预占数 + 在途窗口数
+  function poolTrace(tabs, rsv) {
+    const liveSigs = new Set();
+    for (const k of Object.keys(tabs)) if (tabs[k].sig) liveSigs.add(tabs[k].sig);
+    const split = kind => {
+      let beat = 0, lock = 0;
+      for (const k of Object.keys(tabs)) if (tabs[k].sig && tabs[k].kind === kind) beat++;
+      for (const id of Object.keys(rsv)) if (rsv[id] === kind && !liveSigs.has('id:' + id)) lock++;
+      return beat + '心跳+' + lock + '预占';
+    };
+    const raw = [];
+    const now = Date.now();
+    eachStored(RSV_PREFIX, (id, v) => {
+      if (!v) return;
+      const age = now - (v.ts || 0);
+      const limit = v.taken ? RSV_GRACE_MS : CFG.lockStaleMs;
+      raw.push(id.slice(0, 4) + '/' + (v.kind || '?') + (v.taken ? 'T' : '-') + age + 'ms' + (age > limit ? '过期' : ''));
+    });
+    return '集中[' + split('jz') + '] 自学[' + split('zx') + '] 空闲' + idleTabCount(tabs) +
+      ' 在途' + incomingCount() + ' 总量' + poolTotal(tabs, rsv) + '/' + openCount +
+      ' | 锁:' + (raw.join(',') || '无');
   }
   const estZixueTotal = tabs => (platform && platform.zixue !== undefined ? platform.zixue : 0) + totalStats(tabs).zHours;
   const estJizhongTotal = tabs => (platform && platform.jizhong !== undefined ? platform.jizhong : 0) + totalStats(tabs).jHours;
 
-  /* ================= 课程身份识别 ================= */
+  /* ================= 8. 配额：按剩余课时比例分配窗口（v0.9.0 核心） =================
+   * 唯一配额函数，一键多开/自动补给/链式续课三条路径全部走这里——
+   * 缺口比例变化时，池子构成随续课自然漂移（超编窗口刷完当前课自动收工，
+   * 调度员补另一类窗口），不再出现"先刷完自学再刷集中"。 */
+  function computeQuotas(tabs) {
+    const tZ = (platform && platform.tZixue) || CFG.targetHours;
+    const tJ = (platform && platform.tJizhong) || CFG.targetJizhong;
+    const gapZ = Math.max(0, tZ - estZixueTotal(tabs));
+    const gapJ = Math.max(0, tJ - estJizhongTotal(tabs));
+    const total = gapZ + gapJ;
+    if (total <= 0) return { zx: 0, jz: 0, gapZ: gapZ, gapJ: gapJ };
+    if (gapZ <= 0) return { zx: 0, jz: openCount, gapZ: gapZ, gapJ: gapJ };
+    if (gapJ <= 0) return { zx: openCount, jz: 0, gapZ: gapZ, gapJ: gapJ };
+    // 两类都缺：按比例分，且每类至少 1 个窗口
+    let jz = Math.round(openCount * gapJ / total);
+    jz = Math.min(openCount - 1, Math.max(1, jz));
+    return { zx: openCount - jz, jz: jz, gapZ: gapZ, gapJ: gapJ };
+  }
+
+  /* ================= 9. 坏课黑名单（看门狗放弃的课程，30分钟内不再分配） ================= */
+  function badIds() {
+    const m = store.get('badIds', {});
+    const now = Date.now();
+    const out = {};
+    let dirty = false;
+    for (const id of Object.keys(m)) {
+      if (now - m[id] < CFG.badCourseMs) out[id] = m[id];
+      else dirty = true;
+    }
+    if (dirty) store.set('badIds', out);
+    return out;
+  }
+  function markBad(id) {
+    if (!id) return;
+    const m = badIds();
+    m[id] = Date.now();
+    store.set('badIds', m);
+  }
+
+  /* ================= 10. 课程身份识别 ================= */
   const courseIdFromHash = () => (location.hash.match(/(?:detail|play)\/([0-9a-f-]+)/) || [])[1] || null;
-  // 从卡片 .studyScore 元素挖 Vue 组件数据里的课程id（实测20/20成功）
   function cardCourseId(score) {
     let el = score;
     for (let i = 0; i < 8 && el; i++) {
@@ -315,16 +585,19 @@
     const id = courseIdFromHash();
     if (!id) return;
     if (pending && pending.id === id) return;
-    // 专题班分配的课程标记为集中培训（jz），其余是网络自学（zx）
-    const kind = (store.get('kindMap', {})[id] === 'jz') ? 'jz' : 'zx';
-    const was = !!pending; // 先记下来再赋值：赋值后 pending 恒真，三目会失效
+    const kmHit = store.get('kindMap', {})[id] === 'jz';
+    const kind = kmHit ? 'jz' : 'zx';
+    const was = !!pending;
     pending = { id: id, hours: parseCourseHours(), sig: 'id:' + id, ts: Date.now(), kind: kind };
     sstore.set('pending', pending);
-    log((was ? '切换课程' : '接管当前课程') + '（' + (pending.hours || '?') + ' 学时' + (kind === 'jz' ? '·集中培训' : '') + '）');
+    // 接管即把预占锁转为 taken（而不是删除）：删除会留下"锁没了、心跳还没被其他标签看到"的
+    // 空档，调度员在这 1 拍里会以为少了一个窗口并重复补窗（v0.9.1 修复多开超量的根因）。
+    store.set('rsv_' + id, { kind: kind, ts: Date.now(), taken: true });
+    log((was ? '切换课程' : '接管当前课程') + '（' + (pending.hours || '?') + ' 学时' + (kind === 'jz' ? '·集中培训' : '') +
+        ' id=' + id.slice(0, 4) + (kmHit ? ' kindMap命中' : '') + '）');
   }
 
-  /* ================= 课程队列（API拉取，供一键多开） ================= */
-  // 单课进度查询（平台侧真实进度 0-100，POST /v1/knowledge/{id} 的 studyschedule 字段）
+  /* ================= 11. 课程队列（API拉取） ================= */
   async function fetchCourseProgress(id) {
     try {
       const j = await apiPost('/v1/knowledge/' + id, {
@@ -332,9 +605,8 @@
         masterType: '', masterID: '', checkDelete: '1',
       });
       return (j && typeof j.studyschedule === 'number') ? j.studyschedule : null;
-    } catch (e) { return null; } // 失败视为未知，保留该课程
+    } catch (e) { return null; }
   }
-  // 批量剔除平台侧已完成的课程（并发5，失败保留）。返回 {kept, dropped}
   async function filterUncompleted(courses) {
     const kept = [], dropped = [];
     for (let i = 0; i < courses.length; i += 5) {
@@ -350,19 +622,17 @@
   }
 
   async function fetchCourseQueue(need) {
-    // 学习历史（尽力而为）：优先挑没碰过的课，减少"已学完白跑一趟"
     let historyIds = new Set();
     try {
       const h = await apiPost('/v1/hf/studyHistory/query', { pageSize: 500, currPage: 1 });
       if (h && h.list) historyIds = new Set(h.list.map(x => x.resourceId).filter(Boolean));
-    } catch (e) { /* 忽略，队列照样能用 */ }
+    } catch (e) { /* 忽略 */ }
 
-    const locks = lockedSigs(registry());
+    const bad = badIds();
+    const locks = lockedSigs(registry(), reservations());
     const queue = [];
-    const seenIds = new Set(); // 分页可能重叠，按id去重
-    // 过滤器逐层计数：队列为空时一眼看出哪一层滤光了
-    const filt = { total: 0, dup: 0, done: 0, locked: 0, notVideo: 0, noHours: 0, pageErr: 0 };
-    // 全量扫描（约1100+门），单页失败跳过不影响整体
+    const seenIds = new Set();
+    const filt = { total: 0, dup: 0, done: 0, locked: 0, notVideo: 0, noHours: 0, bad: 0, pageErr: 0 };
     for (let offset = 0; offset < 1300 && queue.length < need * 5; offset += 100) {
       let j;
       try {
@@ -380,43 +650,42 @@
         if (seenIds.has(c.id)) { filt.dup++; continue; }
         seenIds.add(c.id);
         if (doneIds.includes(c.id)) { filt.done++; continue; }
+        if (bad[c.id]) { filt.bad++; continue; }
         if (locks.includes('id:' + c.id)) { filt.locked++; continue; }
         if (CFG.preferVideoOnly && c.fileType !== 'Video') { filt.notVideo++; continue; }
-        const mins = c.standardStudyHours || 0;   // 接口字段名有误导，实际是视频分钟数
-        const hours = c.knowledgeHours || 0;      // 完成可获得的学时
+        const mins = c.standardStudyHours || 0;
+        const hours = c.knowledgeHours || 0;
         if (!mins || !hours) { filt.noHours++; continue; }
         queue.push({ id: c.id, title: c.title, hours: hours, mins: mins,
                      fresh: !historyIds.has(c.id), ratio: hours * 60 / mins });
       }
     }
     log('课程扫描：共 ' + filt.total + ' 门，排除[已完成' + filt.done + ' 锁定' + filt.locked +
-        ' 课程包' + filt.notVideo + ' 无学时' + filt.noHours + ' 重复' + filt.dup + ']' +
+        ' 课程包' + filt.notVideo + ' 无学时' + filt.noHours + ' 重复' + filt.dup + ' 黑名单' + filt.bad + ']' +
         '，可用 ' + queue.length + ' 门' + (filt.pageErr ? '，接口失败 ' + filt.pageErr + ' 页' : ''));
-    // 性价比优先：学时/分钟 降序（单位挂机时间收益最大），没碰过的作为平局加分项
     queue.sort((a, b) => b.ratio - a.ratio || ((b.fresh ? 1 : 0) - (a.fresh ? 1 : 0)));
-    // 平台侧进度预检：剔除账号已学完的（doneIds是本地的，跨浏览器/历史完成盖不住）
     const head = queue.slice(0, Math.max(need * 8, 20));
     const { kept, dropped } = await filterUncompleted(head);
     if (dropped.length) {
       log('平台进度预检：剔除已学完 ' + dropped.length + ' 门');
       const dropIds = dropped.map(c => c.id);
       doneIds = doneIds.concat(dropIds.filter(id => !doneIds.includes(id)));
-      store.set('doneIds', doneIds); // 顺手补记，以后不用再查
+      store.set('doneIds', doneIds);
     }
-    return kept.concat(queue.slice(head.length)); // 预检过的在前，未检的垫底
+    return kept.concat(queue.slice(head.length));
   }
 
-  /* ================= 专题班（集中培训） ================= */
+  /* ================= 12. 专题班（集中培训） ================= */
   const wsIdFromUrl = () => (location.href.match(/[?&]id=([0-9a-f-]{8,})/) || [])[1] || null;
   const onWsDetail = () => location.pathname.includes('/workshop/') && /detail/.test(location.hash);
 
   async function fetchWorkshop(wsId) {
-    try { // 已报名视角（含每门课真实进度）
+    try {
       const j = await apiGet('/v1/workshop/users/workshops/v2/' + wsId);
       const d = j && (j.data || j);
       if (d && d.contentList) return d;
     } catch (e) {}
-    const j2 = await apiGet('/v1/workshop/workshops/' + wsId); // 未报名视角
+    const j2 = await apiGet('/v1/workshop/workshops/' + wsId);
     return j2 && (j2.data || j2);
   }
   function wsCourses(d) {
@@ -426,7 +695,6 @@
                    mins: c.standardStudyHours || 0, progress: c.progress || 0 }))
       .filter(c => c.hours > 0 && c.mins > 0);
   }
-  // 标记课程属于集中培训，并记住它来自哪个班（多班并行时换课要靠 wsMap 找对队列，否则串班）
   function markJz(ids, wsId) {
     const m = store.get('kindMap', {});
     ids.forEach(id => { m[id] = 'jz'; });
@@ -442,7 +710,6 @@
     }
   }
 
-  // 专题班队列缓存（每班一份，60秒新鲜度，进度随刷在变）
   async function getWsQueue(wsId) {
     const q = store.get('wsq_' + wsId, null);
     if (q && Date.now() - q.ts < 60000 && q.items.length) return q;
@@ -453,32 +720,34 @@
     store.set('wsq_' + wsId, fresh);
     return fresh;
   }
+  // 弹出与预占同一拍完成（v0.7.8 修复的防重复分配，v0.9.0 改为独立锁键）
   async function popWsQueue(wsId) {
     const q = await getWsQueue(wsId);
-    const locks = lockedSigs(registry());
-    const item = q.items.find(c => !doneIds.includes(c.id) && !doneSigs.includes('id:' + c.id) && !locks.includes('id:' + c.id)) || null;
+    const bad = badIds();
+    const locks = lockedSigs(registry(), reservations());
+    const item = q.items.find(c => !doneIds.includes(c.id) && !doneSigs.includes('id:' + c.id) &&
+      !bad[c.id] && !locks.includes('id:' + c.id)) || null;
     if (item) {
       q.items = q.items.filter(c => c.id !== item.id);
       store.set('wsq_' + wsId, q);
+      reserve(item.id, 'jz');
     }
     return item;
   }
 
-  // 自学已达标时的自动选班：返回最多 k 个班（多班并行：单班尾部课程少于窗口数时第二班补位）
-  // 优先已报名且有剩余课程的班（含"我的"列表，公开列表可能漏已报名的班）；都没有则挑公开列表里有课的班先报名再刷
   async function pickWorkshopQueues(k) {
     const picks = [];
     const seen = new Set();
+    const bad = badIds();
     const remainOf = d => {
-      const locks = lockedSigs(registry());
+      const locks = lockedSigs(registry(), reservations());
       const r = wsCourses(d).filter(c => c.progress < 100 &&
-        !doneIds.includes(c.id) && !doneSigs.includes('id:' + c.id) && !locks.includes('id:' + c.id));
-      // 性价比排序（学时/分钟降序），与课程中心/本班队列口径一致
+        !doneIds.includes(c.id) && !doneSigs.includes('id:' + c.id) &&
+        !bad[c.id] && !locks.includes('id:' + c.id));
       r.sort((a, b) => (b.hours * 60 / b.mins) - (a.hours * 60 / a.mins));
       return r;
     };
     const add = hit => { if (hit && !seen.has(hit.wsId)) { seen.add(hit.wsId); picks.push(hit); } };
-    // 已报名的班探测：users视角成功=已报名，有真实进度且无需再报名
     const tryRegistered = async w => {
       let d = null;
       try {
@@ -489,14 +758,12 @@
       const remain = remainOf(d);
       return remain.length ? { wsId: w.id, name: d.name || w.name || '', items: remain } : null;
     };
-    // ① 公开列表里的已报名班
     const j = await apiGet('/v1/workshop/workshops/home?limit=50&offset=0&orderby=praise&direction=DESC&collegeId=&departmentId=&key=&tagId=&status=1');
     const list = (j && j.datas) || [];
     for (const w of list) {
       if (picks.length >= k) return picks;
       add(await tryRegistered(w));
     }
-    // ② "我的"列表（已报名的班可能不在公开列表）
     try {
       const mj = await apiGet('/v1/workshop/users/workshops?limit=50&offset=0');
       const mine = (mj && (mj.datas || (mj.data && mj.data.datas) || mj.data)) || [];
@@ -505,7 +772,6 @@
         add(await tryRegistered(w));
       }
     } catch (e) { log('我的专题班列表拉取失败: ' + e.message); }
-    // ③ 公开列表里未报名的班：先确认有课再报名（不产生无谓报名记录），报名后取真实进度
     for (const w of list) {
       if (picks.length >= k) return picks;
       if (seen.has(w.id)) continue;
@@ -521,21 +787,32 @@
         const r = await apiGet('/v1/workshop/users/workshops/v2/' + w.id);
         d = r && (r.data || r);
       } catch (e) { d = null; }
-      if (!d || !d.contentList) continue; // 报名未生效，跳过
+      if (!d || !d.contentList) continue;
       const remain = remainOf(d);
       if (remain.length) add({ wsId: w.id, name: d.name || w.name || '', items: remain });
     }
     return picks;
   }
 
-  let wsEnrollAt = 0, wsAdvanceAt = 0, wsOpenAt = 0;
+  // 调度员取集中培训课程来源：当前在专题班页用本班，否则用缓存的自动选班（60秒新鲜度）
+  async function jzSourceWs() {
+    if (onWsDetail() && wsIdFromUrl()) return wsIdFromUrl();
+    const c = store.get('autoWs', null);
+    if (c && Date.now() - c.ts < 60000) return c.wsId;
+    const picks = await pickWorkshopQueues(1);
+    if (!picks.length) return null;
+    store.set('autoWs', { wsId: picks[0].wsId, ts: Date.now() });
+    log('调度员选中专题班：《' + (picks[0].name || '').slice(0, 16) + '》（可刷 ' + picks[0].items.length + ' 门）');
+    return picks[0].wsId;
+  }
+
+  let wsEnrollAt = 0, wsAdvanceAt = 0;
+  // 专题班页控制：只负责报名与换班导航；窗口补充统一由调度员 ensurePool 负责
   async function handleWorkshop() {
     if (!onWsDetail()) return;
     const wsId = wsIdFromUrl();
     if (!wsId) return;
-    store.set('lastWsId', wsId); // 供脚本窗口换课时找队列
-    // ① 未报名先报名（专题班特有步骤）。DOM按钮+API双保险：
-    // 按钮点击10秒后仍在报名页 → 改走 registerPOST 直接报名（按钮失灵/弹确认未闭环的兜底）
+    store.set('lastWsId', wsId);
     const enrollBtn = findLeafByText(['立即报名']);
     if (enrollBtn) {
       if (Date.now() - wsEnrollAt > 10000) {
@@ -554,33 +831,16 @@
       return;
     }
     const tJ = (platform && platform.tJizhong) || CFG.targetJizhong;
-    if (estJizhongTotal(registry()) >= tJ) return; // 集中培训已达标
-    // ② 读本班课程进度
+    if (estJizhongTotal(registry()) >= tJ) return;
     let q;
     try { q = await getWsQueue(wsId); } catch (e) { return; }
     const remain = q.items.filter(c => !doneIds.includes(c.id) && !doneSigs.includes('id:' + c.id));
-    if (!remain.length) {
-      // ③ 本班刷完，换下一个专题班
-      if (Date.now() - wsAdvanceAt > 15000) {
-        wsAdvanceAt = Date.now();
-        log('《' + (q.name || '').slice(0, 18) + '》刷完，找下一个专题班…');
-        nextWorkshop(wsId);
-      }
-      return;
+    if (!remain.length && Date.now() - wsAdvanceAt > 15000) {
+      wsAdvanceAt = Date.now();
+      log('《' + (q.name || '').slice(0, 18) + '》刷完，找下一个专题班…');
+      store.del('autoWs'); // 调度员缓存同步失效
+      nextWorkshop(wsId);
     }
-    // ④ 窗口不足就补开本班课程（按缺口比例分配名额）
-    if (opening || replenishInFlight) return;
-    if (countWorkersByKind(registry(), 'jz') >= allocShare('jz')) return;
-    if (Date.now() - wsOpenAt < CFG.replenishMs) return;
-    wsOpenAt = Date.now();
-    replenishInFlight = true;
-    popWsQueue(wsId).then(item => {
-      if (!item) return;
-      if (countWorkersByKind(registry(), 'jz') >= allocShare('jz')) return;
-      markJz([item.id], wsId); // 先标记集中培训+所属班级（预占在pop内部已按jz记账，这里兜底kindMap/wsMap）
-      const w = window.open('https://u.ccb.com/course/#/detail/' + item.id, '_blank');
-      if (w) log('集中培训开窗：' + item.title.slice(0, 14) + '（' + item.hours + '学时/' + item.mins + '分钟）');
-    }).catch(() => {}).finally(() => { replenishInFlight = false; });
   }
 
   async function nextWorkshop(curWsId) {
@@ -598,7 +858,6 @@
           return;
         }
       }
-      // 公开列表没有可刷的班了：扫一遍"我的"列表，已报名的班可能不在公开列表里
       try {
         const mj = await apiGet('/v1/workshop/users/workshops?limit=50&offset=0');
         const mine = (mj && (mj.datas || (mj.data && mj.data.datas) || mj.data)) || [];
@@ -618,234 +877,254 @@
     } catch (e) { log('专题班列表拉取失败: ' + e.message); }
   }
 
-  /* ================= 一键多开 ================= */
-  let opening = false;
-  // 预占锁：分配课程时立刻写入注册表，窗口加载的几秒内其他标签也不会重复选它
-  function reserveCourse(id) {
-    const tabs = registry();
-    tabs['rsv_' + id] = { sig: 'id:' + id, kind: (store.get('kindMap', {})[id] === 'jz') ? 'jz' : 'zx', zHours: 0, jHours: 0, courses: 0, ts: Date.now() };
-    store.set('tabs', tabs);
+  /* ================= 13. 窗口池调度员（v0.9.0 统一窗口管理） =================
+   * 任何"稳定空闲"标签（门户首页/专题班详情页、非脚本窗口、无进行中课程）都可竞选调度员；
+   * 租约 8 秒，持有者每拍续期，失联后其他标签接管——调度员本身也有容错。
+   * 职责：按 computeQuotas 的配额清点池子（在刷+预占），哪类缺补哪类，一拍至多补一个，
+   * 间隔带随机抖动。窗口失效（崩溃/被关/看门狗放弃）→ 心跳/预占过期 → 自动补充。 */
+  let schedBusy = false;
+  let nextReplenishAt = 0;
+  let replenishWarnedAt = 0;
+  let lastPoolTraceAt = 0;
+
+  function canScheduleHere() {
+    if (window.opener || pending) return false; // 脚本窗口随时会关、有课在刷的标签角色不稳定
+    return location.pathname.includes('/portal/') || onWsDetail();
   }
-  // 释放预占锁：开窗失败/补给取消时用（预占锁也会占窗口名额并阻止重选该课）
-  function unreserveCourse(id) {
-    const tabs = registry();
-    delete tabs['rsv_' + id];
-    store.set('tabs', tabs);
-  }
-  let lastMultiOpenAt = store.get('lastMultiOpenAt', 0);
-  async function multiOpen() {
-    if (opening) return;
+  function acquireSched() {
     const now = Date.now();
-    // 防重复点击：30秒内只允许发起一次（队列拉取期间窗口空白，容易误再点）
-    if (now - lastMultiOpenAt < 30000) { log('30秒内已发起过多开，忽略本次点击'); return; }
-    lastMultiOpenAt = now; store.set('lastMultiOpenAt', now);
-    opening = true;
-    const wsMode = onWsDetail();
-    const wsId = wsIdFromUrl(); // 无论 wsMode 真假都先取：专题班列表/页URL异常时 wsMode 为 false，也能拿到班级id
-    // 先在点击手势内同步开空白窗（手势过期后window.open会被拦截），再异步分配课程
-    const wins = [];
-    for (let i = 0; i < openCount; i++) {
-      const w = window.open('about:blank', '_blank');
-      if (w) wins.push(w);
-      else break; // Chrome 一次点击默认只允许弹一个窗
-    }
-    if (!wins.length) {
-      log('弹窗被拦截：点地址栏右侧拦截图标→始终允许 u.ccb.com 弹窗');
-      opening = false;
-      return;
-    }
-    if (wins.length < openCount) {
-      log('已开 ' + wins.length + ' 个，其余被浏览器拦截。一次开满的方法：点地址栏右侧拦截图标→「始终允许此网站弹出窗口」→重试；或直接再点几次本按钮');
-    }
-    // 后台标签的媒体加载靠"可见性伪装"解决（见文件头部）：window.focus() 在macOS/Chrome基本无效，不再尝试
-    setRunning(true);
-    // 双轨感知：先刷新学时快照再决定刷哪类（修复：此前只看当前页面，自学达标后仍开自学课）
-    await fetchPlatformHours();
-    // 快照不可用时宁可不刷也不错刷：清过localStorage/接口异常时 gapZ 会误判为"自学未满"，
-    // 导致全队刷错赛道（实测一晚+24.5自学、集中零增长的血案）
-    if (!platform) {
-      wins.forEach(w => { try { w.close(); } catch (e) {} });
-      log('学时快照读取失败（接口异常或存储被清空），中止多开。请刷新页面等面板显示学时后重试');
-      opening = false;
-      return;
-    }
-    const tabsNow = registry();
-    const tZ = (platform && platform.tZixue) || CFG.targetHours;
-    const tJ = (platform && platform.tJizhong) || CFG.targetJizhong;
-    const gapZ = Math.max(0, tZ - estZixueTotal(tabsNow));
-    const gapJ = Math.max(0, tJ - estJizhongTotal(tabsNow));
-    if (!wsMode && gapZ <= 0 && gapJ <= 0) {
-      wins.forEach(w => { try { w.close(); } catch (e) {} });
-      log('集中培训与网络自学均已达标，无需刷课');
-      opening = false;
-      return;
-    }
-    // 对称闸门：专题班页点"多开本班"但集中已达标 → 拒开集中窗口（还差自学就引导去课程中心）
-    if (wsMode && gapJ <= 0) {
-      wins.forEach(w => { try { w.close(); } catch (e) {} });
-      log(gapZ > 0
-        ? '集中培训已达标，本班多开已取消（还差自学 ' + gapZ.toFixed(1) + ' 学时，请到课程中心页点多开刷自学）'
-        : '两类均已达标，无需刷课');
-      opening = false;
-      return;
-    }
-    // 自学已达标、集中未达标、不在专题班页：自动转专题班模式（集中培训）
-    const autoWs = !wsMode && gapZ <= 0 && gapJ > 0;
-    const jzMode = wsMode || autoWs;
-    log('已开 ' + wins.length + ' 个窗口，' +
-        (wsMode ? '正在分配本班课程…' : autoWs ? '自学已达标，自动挑选专题班（集中培训）…' : '正在分配课程…'));
-    // 统一返回 {wsId, items}（单班）或 {picks:[{wsId,name,items},...]}（autoWs 多班并行）；
-    // autoWs 找不到可刷的班返回 null。getWsQueue 可能返回空队列，但不会返回 null
-    const queuePromise = wsMode
-      ? getWsQueue(wsId).then(q => ({ wsId: wsId, items: q.items
-          .filter(c => !doneIds.includes(c.id) && !doneSigs.includes('id:' + c.id))
-          .map(c => ({ id: c.id, title: c.title, hours: c.hours, mins: c.mins })) }))
-      : autoWs
-        ? (wsId
-            // 地址栏里就有班级id（专题班列表/详情页URL异常）→ 直接用该班队列，不再重新选班
-            ? getWsQueue(wsId).then(q => ({ wsId: wsId, items: q.items
-                .filter(c => !doneIds.includes(c.id) && !doneSigs.includes('id:' + c.id) && c.progress < 100)
-                .map(c => ({ id: c.id, title: c.title, hours: c.hours, mins: c.mins })) }))
-            : pickWorkshopQueues(2).then(picks => {
-                if (!picks.length) return null;
-                log('选中专题班：' + picks.map(p => '《' + p.name.slice(0, 12) + '》（可刷 ' + p.items.length + ' 门）').join(' + '));
-                return { picks: picks };
-              }))
-        : fetchCourseQueue(wins.length).then(items => ({ wsId: null, items: items }));
-    queuePromise
-      .then(pack => {
-        if (!pack) { // autoWs：专题班全刷完或接口异常
-          wins.forEach(w => { try { w.close(); } catch (e) {} });
-          log('没有可刷的专题班（可能已全部刷完），剩余集中培训差额需参加直播/课程包（暂未支持）');
-          return;
-        }
-        // 统一展开为班级数组：wsMode/直接取班是单班，autoWs 可能双班并行
-        const classes = pack.picks || [{ wsId: pack.wsId, name: '', items: pack.items }];
-        // 记账标记 + 换课路由：每门课记 jz 且记它来自哪个班（wsMap），多班并行也不串班
-        if (jzMode) classes.forEach(c => { if (c.wsId) markJz(c.items.map(x => x.id), c.wsId); });
-        if (jzMode && classes[0].wsId) store.set('lastWsId', classes[0].wsId); // 兜底默认；精确路由靠 wsMap
-        // autoWs 没有现成调度页：每个选中的班配一个窗口当调度员（报名/换班/补窗闭环，共享全局名额上限互不超开），别关它们
-        const wsUrl = id => 'https://u.ccb.com/workshop/#/detail?id=' + id;
-        let wi = 0;
-        if (autoWs) {
-          for (const c of classes) {
-            if (wi < wins.length) { try { wins[wi].location.href = wsUrl(c.wsId); } catch (e) {} wi++; }
-          }
-          log('调度页×' + Math.min(classes.length, wins.length) + '（自动报名/换班/补窗），别关；其余窗口分课');
-        }
-        const courseWins = wins.slice(wi);
-        // 课程按班依次铺平分配：A班分完分B班（每门课已带 wsId 记账，窗口刷完回本班换课）
-        const flat = [];
-        classes.forEach(c => c.items.forEach(x => flat.push(x)));
-        if (!flat.length) {
-          log(jzMode ? '所选班级课程已刷完，多余窗口在调度页待命' : '队列为空：空白窗口改开列表页自选课');
-        } else if (flat.length < courseWins.length) {
-          log('可刷课程共 ' + flat.length + ' 门，多余窗口' + (jzMode ? '在调度页待命' : '改开列表页自选课'));
-        }
-        courseWins.forEach((w, i) => {
-          try {
-            if (flat[i]) {
-              reserveCourse(flat[i].id); // 立刻预占，防重复分配
-              w.location.href = 'https://u.ccb.com/course/#/detail/' + flat[i].id;
-            } else {
-              // 不再关窗：自学去列表页DOM选课兜底；集中培训的多余窗口去调度页（去自学列表会白刷自学学时）
-              w.location.href = jzMode ? wsUrl(classes[0].wsId) : 'https://u.ccb.com/course/#/list/1';
-            }
-          } catch (e) { /* 窗口可能已被用户关掉 */ }
-        });
-        log('分配完成：' + flat.slice(0, courseWins.length)
-          .map(c => c.title.slice(0, 12) + '(' + c.hours + '学时/' + c.mins + '分钟)')
-          .join('、').slice(0, 90));
-        // 队列余量存入缓存，补给员后续直接用（专题班队列由调度页自管）
-        if (!jzMode && flat.length > courseWins.length) {
-          store.set('queue', { items: flat.slice(courseWins.length), ts: Date.now() });
-        }
-      })
-      .catch(e => {
-        wins.forEach(w => { try { w.close(); } catch (e2) {} });
-        log('课程队列获取失败: ' + e.message);
-      })
-      .finally(() => { opening = false; });
+    const l = store.get('sched', null);
+    if (l && l.tabId !== tabId && now - l.ts < CFG.schedLeaseMs) return false;
+    store.set('sched', { tabId: tabId, ts: now });
+    return true;
   }
 
-  /* ================= 补给员（空闲标签自动补充窗口，形成闭环） ================= */
-  // 队列缓存：多开剩余的队列 + 取空后自动重新拉取
+  function openWorker(url, item, kind) {
+    // 开窗前复核名额：异步拉队列期间别的调度可能已落地
+    const tabs = registry(), rsv = reservations();
+    const q = computeQuotas(tabs);
+    // 注意：课程在 popQueue/popWsQueue 里已先预占（本窗口已计入 countKind），
+    // 所以这里必须用 >（用 >= 会把自己挡在门外，导致永远补不满）。
+    // 防超量由 ensurePool 的 poolTotal 闸门负责（含在途窗口）。
+    if (countKind(tabs, rsv, kind) > q[kind]) {
+      if (item) unreserve(item.id);
+      log('窗口配额已满（' + (kind === 'jz' ? '集中' : '自学') + ' ' + countKind(tabs, rsv, kind) + '/' + q[kind] + '），取消本次补给');
+      return;
+    }
+    const w = window.open(url, '_blank');
+    if (w) {
+      log('补给新窗口[' + (kind === 'jz' ? '集中' : '自学') + ']：' +
+          (item ? item.title.slice(0, 15) + '（' + item.hours + '学时/' + item.mins + '分钟）' : url) +
+          '（当前 ' + (countKind(registry(), reservations(), kind)) + '/' + q[kind] + '）');
+    } else {
+      if (item) unreserve(item.id);
+      const now = Date.now();
+      if (now - replenishWarnedAt > 60000) {
+        replenishWarnedAt = now;
+        log('补给窗口被拦截：请允许本站弹窗，或手动点"一键多开"');
+      }
+    }
+  }
+
+  function ensurePool() {
+    if (!CFG.autoReplenish || !running || opening) return;
+    if (!platform) return;                       // 快照不可用时不补给（防错刷赛道）
+    if (store.get('authDead', 0)) return;        // 登录失效，停止扩张
+    if (!canScheduleHere() || schedBusy) return;
+    if (!acquireSched()) return;
+    const now = Date.now();
+    if (now < nextReplenishAt) return;
+    const tabs = registry(), rsv = reservations();
+    const q = computeQuotas(tabs);
+    /* 池子满闸门（v0.9.2 重写）：按真实存活标签数判断，空闲标签也占名额。
+     * 旧版只在"多开在途"时拦，且 poolTotal 不数空闲标签 → 账本永远显示不满 →
+     * 补给永不停止，标签数只增不减（实测 148 个标签 / 目标 6 个）。
+     * 现在只要存活标签数达到 openCount 就不再开新窗；
+     * 配额漂移（如自学达标、集中要多补）靠超编窗口刷完当前课自行收工来腾名额。 */
+    if (poolTotal(tabs, rsv) >= openCount) {
+      nextReplenishAt = Date.now() + CFG.replenishMs;
+      return;
+    }
+    // 池子未满：打印一次明细（30秒节流），便于排查"窗口数不对"类问题
+    if (now - lastPoolTraceAt > 30000) {
+      lastPoolTraceAt = now;
+      log('补给判定：' + poolTrace(tabs, rsv));
+    }
+    /* v0.9.3：候选类别按缺口排队，某一类队列空时自动顺延另一类。
+     * 旧版逻辑：先选 jz，jz 配额没补满但专题班队列空 → 直接 return，
+     * 结果集中侧卡死时，明明有货的自学名额也一起饿死（实测：集中培训几小时不涨，
+     * 自学配额 2 个窗口一个都没开出来）。现在两类逐个尝试，开成功一个就收工。 */
+    const tryKinds = [];
+    if (countKind(tabs, rsv, 'jz') < q.jz) tryKinds.push('jz');
+    if (countKind(tabs, rsv, 'zx') < q.zx) tryKinds.push('zx');
+    if (!tryKinds.length) return;
+    nextReplenishAt = now + CFG.replenishMs + Math.random() * CFG.jitterMs;
+    schedBusy = true;
+    (async () => {
+      for (const k of tryKinds) {
+        if (k === 'jz') {
+          const wsId = await jzSourceWs();
+          if (!wsId) {
+            store.set('jzEmptyAt', Date.now()); // v0.9.3：集中队列空标记（面板提示需报名新专题班）
+            log('没有可刷的专题班（集中培训差额需直播/课程包）');
+            continue;
+          }
+          const item = await popWsQueue(wsId);
+          if (!item) {
+            store.set('jzEmptyAt', Date.now());
+            store.del('autoWs'); store.del('wsq_' + wsId);
+            log('专题班队列已空，下周期重新选班');
+            continue;
+          }
+          store.del('jzEmptyAt');
+          markJz([item.id], wsId);
+          store.set('lastWsId', wsId);
+          openWorker('https://u.ccb.com/course/#/detail/' + item.id, item, 'jz');
+          return;
+        }
+        const item = await popQueue();
+        if (!item) { log('课程队列已空，暂不补给'); continue; }
+        openWorker('https://u.ccb.com/course/#/detail/' + item.id, item, 'zx');
+        return;
+      }
+    })().catch(e => log('补给失败: ' + e.message))
+        .finally(() => { schedBusy = false; });
+  }
+
+  /* ================= 14. 自学队列缓存 ================= */
   async function popQueue() {
     let q = store.get('queue', { items: [], ts: 0 });
     if (!q.items.length || Date.now() - q.ts > 10 * 60 * 1000) {
       const fresh = await fetchCourseQueue(20);
       q = { items: fresh, ts: Date.now() };
     }
-    // 弹出时再核对锁和完成记录（缓存期间状态可能已变）。rsv_预占锁也会挡住重复分配
-    const locks = lockedSigs(registry());
+    const bad = badIds();
+    const locks = lockedSigs(registry(), reservations());
     let item = null;
     while (q.items.length) {
       const c = q.items.shift();
-      if (!locks.includes('id:' + c.id) && !doneIds.includes(c.id) && !doneSigs.includes('id:' + c.id)) { item = c; break; }
+      if (!bad[c.id] && !locks.includes('id:' + c.id) && !doneIds.includes(c.id) && !doneSigs.includes('id:' + c.id)) {
+        item = c; break;
+      }
     }
     store.set('queue', q);
-    if (item) reserveCourse(item.id); // 原子预占：与弹队列同一拍完成，别的补给员绝对拿不到这门
+    if (item) reserve(item.id, 'zx'); // 原子预占
     return item;
   }
 
-  let replenishWarnedAt = 0;
-  let replenishInFlight = false;   // 关键防爆炸：队列拉取是异步的（2-4秒），未落地前绝不再发起
-  function countWorkers(tabs) {
+  /* ================= 15. 一键多开（v0.9.0：按配额比例分配两类窗口） ================= */
+  let opening = false;
+  let lastMultiOpenAt = store.get('lastMultiOpenAt', 0);
+  async function multiOpen() {
+    if (opening) return;
     const now = Date.now();
-    return Object.keys(tabs).filter(k => tabs[k].sig && now - tabs[k].ts < CFG.lockStaleMs).length;
-  }
-  function countWorkersByKind(tabs, kind) {
-    const now = Date.now();
-    return Object.keys(tabs).filter(k => tabs[k].sig && tabs[k].kind === kind && now - tabs[k].ts < CFG.lockStaleMs).length;
-  }
-  // 按缺口比例分配窗口名额：缺的多分的多；缺口>0时至少1个
-  function allocShare(kind) {
-    const tZ = (platform && platform.tZixue) || CFG.targetHours;
-    const tJ = (platform && platform.tJizhong) || CFG.targetJizhong;
-    const tabs = registry();
-    const gapZ = Math.max(0, tZ - estZixueTotal(tabs));
-    const gapJ = Math.max(0, tJ - estJizhongTotal(tabs));
-    if (gapZ + gapJ <= 0) return 0;
-    const share = (kind === 'jz' ? gapJ : gapZ) / (gapZ + gapJ);
-    const n = Math.round(openCount * share);
-    return (kind === 'jz' ? gapJ : gapZ) > 0 ? Math.max(1, n) : 0;
-  }
-  function maybeReplenish(tabs) {
-    if (!CFG.autoReplenish || !running || pending || opening) return;
-    if (replenishInFlight) return;
-    // 只让门户首页的空闲标签当补给员（列表页标签可能是刷课中转，角色不稳定）
-    if (!location.pathname.includes('/portal/')) return;
-    const now = Date.now();
-    // 补给员互斥锁：10秒有效，持有者每tick续期，防止多标签同时补给
-    const lock = store.get('replenishLock', null);
-    if (lock && lock.tabId !== tabId && now - lock.ts < 10000) return;
-    store.set('replenishLock', { tabId, ts: now });
-    // 自学已达标就不再开课程窗口；未达标时按缺口比例分配窗口数
-    if (!platform) return; // 快照不可用时不补给（误判"自学未满"会错刷整晚）
-    const tZ = (platform && platform.tZixue) || CFG.targetHours;
-    if (estZixueTotal(tabs) >= tZ) return;
-    if (countWorkersByKind(tabs, 'zx') >= allocShare('zx')) return;
-    if (now - store.get('lastReplenish', 0) < CFG.replenishMs) return;
-    store.set('lastReplenish', now);
-    replenishInFlight = true;
-    popQueue().then(item => {
-      if (!item) { log('课程队列已空，暂不补给'); return; }
-      // 开窗前再数一遍：异步期间别的补给可能已落地
-      if (countWorkersByKind(registry(), 'zx') >= allocShare('zx')) { unreserveCourse(item.id); log('自学窗口已够，取消本次补给'); return; }
-      const w = window.open('https://u.ccb.com/course/#/detail/' + item.id, '_blank');
-      if (w) log('补给新窗口：' + item.title.slice(0, 15) + '（当前窗口 ' + countWorkers(registry()) + '/' + openCount + '）');
-      else { // 弹窗被拦截：释放预占名额，并按需提示
-        unreserveCourse(item.id);
-        if (now - replenishWarnedAt > 60000) {
-          replenishWarnedAt = now;
-          log('补给窗口被拦截：请允许本站弹窗，或手动点"一键多开"');
+    if (now - lastMultiOpenAt < 30000) { log('30秒内已发起过多开，忽略本次点击'); return; }
+    /* v0.9.2 总量闸门：池子里已有活窗口（含空闲的）就只补足到 openCount，不再无条件新开一批。
+     * 旧版每次点击都开 openCount 个，间隔超过 30 秒的连点会把窗口数叠成 openCount 的倍数
+     * （README 还教用户"连点几次即可开满"，正是这么叠起来的）。 */
+    const alive = poolTotal(registry(), reservations());
+    if (alive >= openCount) {
+      log('已有 ' + alive + ' 个窗口在跑（上限 ' + openCount + '），忽略本次多开；要重开请先关掉多余窗口');
+      return;
+    }
+    lastMultiOpenAt = now; store.set('lastMultiOpenAt', now);
+    opening = true;
+    const want = Math.min(openCount, openCount - alive); // 补足到目标数，不是每次都开满
+    // 先在点击手势内同步开空白窗（手势过期后window.open会被拦截），再异步分配课程
+    const wins = [];
+    for (let i = 0; i < want; i++) {
+      const w = window.open('about:blank', '_blank');
+      if (w) wins.push(w);
+      else break;
+    }
+    if (!wins.length) {
+      log('弹窗被拦截：点地址栏右侧拦截图标→始终允许 u.ccb.com 弹窗');
+      opening = false;
+      return;
+    }
+    if (wins.length < want) {
+      log('已开 ' + wins.length + ' 个，其余被浏览器拦截（允许本站弹窗后可一键开满）');
+    }
+    addIncoming(wins.length); // 同步占位：拉队列期间调度员不得再补窗
+    setRunning(true);
+    await fetchPlatformHours();
+    if (!platform) {
+      wins.forEach(w => { try { w.close(); } catch (e) {} });
+      clearIncoming();
+      log('学时快照读取失败（接口异常或存储被清空），中止多开。请刷新页面等面板显示学时后重试');
+      opening = false;
+      return;
+    }
+    // 按缺口比例决定这批窗口的赛道构成（修复：旧版两类都缺时全部刷自学）
+    const q = computeQuotas(registry());
+    if (q.zx + q.jz <= 0) {
+      wins.forEach(w => { try { w.close(); } catch (e) {} });
+      clearIncoming();
+      log('集中培训与网络自学均已达标，无需刷课');
+      opening = false;
+      return;
+    }
+    const jzNeed = Math.min(q.jz, wins.length);
+    const zxNeed = Math.min(q.zx, wins.length - jzNeed);
+    log('已开 ' + wins.length + ' 个窗口，按缺口分配：集中培训 ' + jzNeed + ' 个 · 网络自学 ' + zxNeed +
+        ' 个（缺口 集中' + q.gapJ.toFixed(1) + '/自学' + q.gapZ.toFixed(1) + '）');
+
+    const bad = badIds();
+    const locks = lockedSigs(registry(), reservations());
+    // 两路队列并行拉取
+    const zxPromise = zxNeed > 0 ? fetchCourseQueue(wins.length) : Promise.resolve([]);
+    const jzPromise = jzNeed > 0 ? (async () => {
+      const wsId = (onWsDetail() && wsIdFromUrl()) || await jzSourceWs();
+      if (!wsId) return [];
+      const wq = await getWsQueue(wsId);
+      const items = wq.items.filter(c => !doneIds.includes(c.id) && !doneSigs.includes('id:' + c.id) &&
+        !bad[c.id] && !locks.includes('id:' + c.id));
+      markJz(items.map(x => x.id), wsId);
+      store.set('lastWsId', wsId);
+      store.set('autoWs', { wsId: wsId, ts: Date.now() }); // 调度员后续也从这里补
+      return items;
+    })() : Promise.resolve([]);
+
+    Promise.all([zxPromise, jzPromise])
+      .then(([zxItems, jzItems]) => {
+        if (jzNeed > 0 && !jzItems.length) log('集中培训无可刷课程（专题班可能已全部刷完）');
+        if (zxNeed > 0 && !zxItems.length) log('自学课程队列为空');
+        let wi = 0;
+        const assigned = [];
+        const nav = (w, url) => { try { w.location.href = url; } catch (e) {} };
+        // 先分集中培训，再分网络自学；集中队列不足时剩余窗口自动顺延给自学（比例漂移由调度员后续修正）
+        const plan = [];
+        jzItems.slice(0, jzNeed).forEach(it => plan.push({ item: it, kind: 'jz' }));
+        zxItems.slice(0, wins.length - plan.length).forEach(it => plan.push({ item: it, kind: 'zx' }));
+        for (const p of plan) {
+          if (wi >= wins.length) break;
+          if (p.kind === 'jz') {
+            const wsq = store.get('wsq_' + store.get('lastWsId', ''), null); // 从班队列移除（与popWsQueue口径一致）
+            if (wsq) { wsq.items = wsq.items.filter(c => c.id !== p.item.id); store.set('wsq_' + store.get('lastWsId', ''), wsq); }
+          }
+          reserve(p.item.id, p.kind);
+          decIncoming(); // 该窗口已落地：释放一个在途名额（预占锁接手）
+          nav(wins[wi], 'https://u.ccb.com/course/#/detail/' + p.item.id);
+          assigned.push(p.item.title.slice(0, 12) + '(' + (p.kind === 'jz' ? '集中' : '自学') + p.item.hours + '学时)');
+          wi++;
         }
-      }
-    }).catch(e => log('补给失败: ' + e.message))
-      .finally(() => { replenishInFlight = false; });
+        // 多余窗口直接关闭：调度员会按配额在需要时补新窗（旧版送列表页待命会白刷自学）
+        for (; wi < wins.length; wi++) { try { wins[wi].close(); } catch (e) {} }
+        if (assigned.length) log('分配完成：' + assigned.join('、').slice(0, 120));
+        log('多开落地复核：' + poolTrace(registry(), reservations()));
+        // 自学队列余量存入缓存，调度员后续直接用
+        if (zxItems.length > zxNeed) {
+          store.set('queue', { items: zxItems.slice(zxNeed), ts: Date.now() });
+        }
+      })
+      .catch(e => {
+        wins.forEach(w => { try { w.close(); } catch (e2) {} });
+        log('课程队列获取失败: ' + e.message);
+      })
+      .finally(() => { opening = false; clearIncoming(); });
   }
 
-  /* ================= 弹窗处理 ================= */
+  /* ================= 16. 弹窗与页面错误处理 ================= */
   const POPUP_SEL = '.el-dialog__wrapper, .el-message-box__wrapper, .layui-layer, [class*="dialog"], [class*="modal"], [class*="popup"]';
   const CONFIRM_TEXTS = ['确定', '继续学习', '我知道了', '知道了', '继续', '是'];
   function handlePopups() {
@@ -860,8 +1139,20 @@
       }
     }
   }
+  // 页面级报错提示（el-message 错误条）：只记录不操作，便于排查
+  let lastErrToastAt = 0;
+  function handleErrorToasts() {
+    if (Date.now() - lastErrToastAt < 30000) return;
+    const t = $all('.el-message--error, .el-notification--error').find(visible);
+    if (t) { lastErrToastAt = Date.now(); log('页面报错提示：' + text(t).slice(0, 60)); }
+  }
+  window.addEventListener('error', e => {
+    if (Date.now() - lastErrToastAt < 30000) return;
+    lastErrToastAt = Date.now();
+    log('页面脚本异常：' + (e.message || '').slice(0, 60));
+  });
 
-  /* ================= 倍速锁定 ================= */
+  /* ================= 17. 倍速锁定 ================= */
   let lockedVideo = null;
   function lockRateOn(v) {
     if (lockedVideo === v) return;
@@ -883,12 +1174,46 @@
     );
   }
 
-  /* ================= 播放页 ================= */
+  /* ================= 18. 播放页 + 看门狗（v0.9.0 卡死自愈） =================
+   * 三级检测、逐级升级：
+   * A. 无 video 元素超过 noVideoTimeoutMs → 重载页面；
+   * B. video 存在但 readyState<2（数据未就绪）超过 loadTimeoutMs → 重试 play()，
+   *    再超一倍 → 重载页面（后台标签卡加载的主要自愈路径）；
+   * C. 播放中 currentTime 停滞：>recoverNudgeMs 重新 play()，>stallTimeoutMs 微调进度+play，
+   *    >2倍 stallTimeoutMs → 重载页面；
+   * D. video error 事件 → 直接重载；
+   * 每门课最多重载 maxReloadsPerCourse 次，仍无效 → 进黑名单、关窗（调度员补新窗）。 */
   let completedAt = 0;
   let lastNavAt = 0;
   let lastVidSig = '';
-  let verifying = false;   // 结算前平台进度校验进行中（防tick重入重复结算）
-  const rewatch = {};      // 补尾计数：同一门补2次平台仍不记完成→放弃（防死循环）
+  let verifying = false;
+  const rewatch = {};
+  // 看门狗状态
+  let noVideoSince = 0;
+  let notReadySince = 0;
+  let lastCt = -1, lastCtAt = 0, stallStage = 0;
+
+  function reloadCountFor(id) {
+    const r = sstore.get('reloads', { id: null, n: 0 });
+    return r.id === id ? r.n : 0;
+  }
+  function reloadOrAbandon(reason) {
+    const id = pending ? pending.id : courseIdFromHash();
+    const n = reloadCountFor(id || '?') + 1;
+    sstore.set('reloads', { id: id || '?', n: n });
+    if (n <= CFG.maxReloadsPerCourse) {
+      log(reason + '，2秒后重载页面（第' + n + '/' + CFG.maxReloadsPerCourse + '次）');
+      setTimeout(() => { try { location.reload(); } catch (e) {} }, 2000);
+    } else {
+      log(reason + '，重载' + CFG.maxReloadsPerCourse + '次均无效，放弃本课程（' + CFG.badCourseMs / 60000 + '分钟内不再分配）');
+      markBad(id);
+      const kind = pending ? pending.kind : null;
+      pending = null;
+      sstore.set('pending', null);
+      if (window.opener) { closeSelf(id); return; } // 调度员检测到名额缺口后自动补新窗
+      chainNext(kind, id);
+    }
+  }
 
   function getVideo() {
     const vs = $all('.prism-player video, video').filter(v => v.duration > 0);
@@ -897,22 +1222,34 @@
 
   function handlePlay() {
     ensurePending();
+    const now = Date.now();
     const v = getVideo();
-    if (!v) { log('未找到视频元素，等待页面加载…'); return; }
+
+    // 看门狗A：无视频元素
+    if (!v) {
+      if (!noVideoSince) { noVideoSince = now; log('未找到视频元素，等待页面加载…'); }
+      else if (now - noVideoSince > CFG.noVideoTimeoutMs) { noVideoSince = 0; reloadOrAbandon('播放页无视频元素'); }
+      return;
+    }
+    noVideoSince = 0;
 
     const sig = (v.currentSrc || '').slice(-40) + '|' + Math.round(v.duration || 0);
     if (sig !== lastVidSig) {
       lastVidSig = sig;
       completedAt = 0;
+      notReadySince = 0; lastCt = -1; stallStage = 0;
       lockRateOn(v);
+      v.addEventListener('error', () => {
+        log('视频error事件（code ' + (v.error && v.error.code) + '）');
+        reloadOrAbandon('视频加载错误');
+      });
       log('识别到视频，时长 ' + Math.round(v.duration || 0) + 's');
     }
 
-    // 播放守护：倍速 + 静音 + 暂停恢复（每秒一次，Worker驱动不被后台节流）
+    // 播放守护：倍速 + 静音 + 暂停恢复
     if (v.playbackRate !== rate) { v.playbackRate = rate; log('倍速设置为 ' + rate + 'x'); }
     if (CFG.mute && !v.muted) v.muted = true;
     if (v.paused && !v.ended) {
-      // AliPlayer 包装过的 play() 可能不返回 Promise，做防御
       try {
         const p = v.play();
         if (p && typeof p.then === 'function') {
@@ -922,6 +1259,43 @@
         }
       } catch (e) { log('play()异常: ' + e.message); }
     }
+
+    // 看门狗B：数据未就绪（后台标签卡加载的典型状态）
+    if (!v.ended && v.readyState < 2) {
+      if (!notReadySince) notReadySince = now;
+      const stuck = now - notReadySince;
+      if (stuck > CFG.loadTimeoutMs) {
+        if (stuck > CFG.loadTimeoutMs * 2) {
+          notReadySince = 0;
+          reloadOrAbandon('视频加载超时（readyState=' + v.readyState + '）');
+          return;
+        }
+        // 第一阶段：周期性重试播放（每5秒最多记一次日志）
+        if (stuck % 5000 < CFG.tickMs) log('视频未就绪 ' + Math.round(stuck / 1000) + 's，重试播放…');
+        try { const p = v.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+      }
+    } else notReadySince = 0;
+
+    // 看门狗C：播放中进度停滞
+    if (!v.paused && !v.ended && v.readyState >= 2) {
+      if (v.currentTime !== lastCt) { lastCt = v.currentTime; lastCtAt = now; stallStage = 0; }
+      else if (lastCtAt) {
+        const stall = now - lastCtAt;
+        if (stallStage === 0 && stall > CFG.recoverNudgeMs) {
+          stallStage = 1;
+          log('进度停滞 ' + Math.round(stall / 1000) + 's，重新播放…');
+          try { const p = v.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+        } else if (stallStage === 1 && stall > CFG.stallTimeoutMs) {
+          stallStage = 2;
+          log('停滞未恢复，微调进度重试');
+          try { v.currentTime = Math.max(0, v.currentTime - 0.5); const p = v.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+        } else if (stallStage === 2 && stall > CFG.stallTimeoutMs * 2) {
+          stallStage = 0; lastCt = -1;
+          reloadOrAbandon('播放进度停滞');
+          return;
+        }
+      }
+    } else { lastCt = -1; lastCtAt = 0; stallStage = 0; }
 
     // 完成检测：三条路任一命中
     if (!completedAt) {
@@ -946,16 +1320,15 @@
       return;
     }
 
-    // 结算前校验平台侧真实进度：倍速播放心跳可能丢尾部区间（实测3x下单课只记~90%），
-    // 平台没记完成的课程不能记doneIds——留在队列里稍后自动补尾，否则学时白丢（本地记done后永不重刷）
+    // 结算前校验平台侧真实进度：倍速播放心跳可能丢尾部区间，
+    // 平台没记完成的课程不能记doneIds——留在队列里稍后自动补尾，否则学时白丢
     if (verifying) return;
-    const doneKind = pending ? pending.kind : null; // commitCourse会清空pending，先记kind
+    const doneKind = pending ? pending.kind : null;
     const doneId = pending ? pending.id : null;
     verifying = true;
     (doneId ? fetchCourseProgress(doneId) : Promise.resolve(null))
       .then(prog => {
         if (prog !== null && prog < 99 && (rewatch[doneId] || 0) < 2) {
-          // 平台未记完成：计门数不记学时、不记doneIds，队列会自动补尾
           rewatch[doneId] = (rewatch[doneId] || 0) + 1;
           log('平台进度仅 ' + prog + '%（倍速丢心跳），不记完成，稍后自动补尾（第' + rewatch[doneId] + '次）');
           stats.courses += 1;
@@ -968,19 +1341,16 @@
         }
         lastNavAt = Date.now();
         completedAt = 0;
-        // 脚本开的窗口（有opener）：刷完直接关闭，由补给员/调度页开新窗口接替
         if (CFG.closeOnComplete && window.opener) {
           log('本窗口任务完成，自动关闭');
           setTimeout(closeSelf, 1500);
           return;
         }
-        // 手动开的集中培训窗口：本页换下一门，留在jz赛道（回列表会漂到自学白刷）
         if (doneKind === 'jz') { chainNext(doneKind, doneId); return; }
-        // 手动开的自学窗口：回列表继续刷下一门
         log('返回课程列表…');
         location.hash = '#/list/1';
       })
-      .catch(() => { // 校验接口异常时按原逻辑结算（fail-open）
+      .catch(() => {
         commitCourse();
         lastNavAt = Date.now();
         completedAt = 0;
@@ -1011,7 +1381,7 @@
       sstore.set('stats', stats);
       log('完成课程（无学时信息，本标签 ' + stats.courses + ' 门）');
     }
-    const tabs = heartbeat();
+    const tabs = heartbeat2();
     const tZ = (platform && platform.tZixue) || CFG.targetHours;
     const tJ = (platform && platform.tJizhong) || CFG.targetJizhong;
     if (CFG.autoStopOnTarget && estZixueTotal(tabs) >= tZ && estJizhongTotal(tabs) >= tJ) {
@@ -1019,9 +1389,10 @@
       setRunning(false);
     }
   }
+  // commitCourse 内需要先写心跳再读注册表（自身学时即时入账）
+  function heartbeat2() { heartbeat(); return registry(); }
 
-  // 平台侧早已100%的课程：只补记完成记录（防重复分配），不加学时——
-  // 学时平台早已入账，再加会让本会话估算在下次快照前（≤30秒）重复计数，扭曲名额分配
+  // 平台侧早已100%的课程：只补记完成记录（防重复分配），不加学时
   function markDoneOnly() {
     if (!pending) return;
     if (pending.id && !doneIds.includes(pending.id)) doneIds.push(pending.id);
@@ -1032,8 +1403,8 @@
     sstore.set('pending', null);
   }
 
-  /* ================= 详情页 ================= */
-  let detailSince = 0;    // 进入当前详情页的时间（防卡死计时）
+  /* ================= 19. 详情页 ================= */
+  let detailSince = 0;
   let lastDetailId = null;
 
   function handleDetail() {
@@ -1049,10 +1420,9 @@
       const m = text(label.parentElement).match(/(\d+)\s*%/);
       if (m && parseInt(m[1], 10) >= 100) {
         log('总进度已100%（平台侧早已学完），标记跳过');
-        const doneKind = pending ? pending.kind : null; // 先记kind再清空，换课不能丢赛道
+        const doneKind = pending ? pending.kind : null;
         markDoneOnly();
         lastNavAt = Date.now();
-        // 脚本窗口直接换下一门（不关窗，避免闪烁）；jz手动窗口也留集中赛道（回列表会漂到自学白刷）
         if (window.opener || doneKind === 'jz') { chainNext(doneKind, curId); return; }
         location.hash = '#/list/1';
         return;
@@ -1066,11 +1436,10 @@
       return;
     }
 
-    // 兜底：详情页15秒还没找到进入按钮（已学完的课程按钮是"重新学习"，不在识别范围），
-    // 标记跳过并换课，防止卡死循环
+    // 兜底：详情页15秒还没找到进入按钮，标记跳过并换课，防止卡死循环
     if (Date.now() - detailSince > 15000) {
       log('详情页无可进入按钮（可能已学完或是课程包），标记跳过');
-      const skipKind = pending ? pending.kind : null; // 先记kind再清空，换课不能丢赛道
+      const skipKind = pending ? pending.kind : null;
       if (pending && pending.sig && !doneSigs.includes(pending.sig)) {
         doneSigs.push(pending.sig);
         store.set('doneSigs', doneSigs);
@@ -1083,21 +1452,32 @@
     }
   }
 
-  // 脚本窗口本页换下一门（jz从专题班队列取、取空关窗；zx从课程中心队列取、取空回列表DOM选课）
-  // forceKind：结算/跳过后 pending 已清空，调用方把刚结掉的课程kind传进来，否则jz窗口会漂到zx队列
-  // fromId：刚结掉的课程id——多班并行时靠 wsMap 精确找回"这门课属于哪个班"，不会串班；兜底 lastWsId
+  /* ================= 20. 链式换课（v0.9.0：配额感知） =================
+   * forceKind：结算/跳过后 pending 已清空，调用方把刚结掉的课程kind传进来；
+   * fromId：刚结掉的课程id——多班并行时靠 wsMap 找回"这门课属于哪个班"。
+   * 配额感知：脚本窗口续课前重算配额，本类名额已降为0或本类窗口超编 → 收工关窗，
+   * 调度员会按最新缺口比例补另一类窗口（池子构成随缺口漂移的闭环）。 */
   function chainNext(forceKind, fromId) {
-    // 集中培训的课从专题班队列取（记住当前班级id），否则从课程中心队列取
     const kind = forceKind || (pending && pending.kind);
-    // 达标闸门（两条赛道对称）：任一赛道达标，该赛道窗口收工不续课——
-    // 杀链式僵尸窗口：老版本/残留窗口不关就链式刷一整晚（新开窗口的闸门管不住已在链上的）
-    if (platform) {
-      if (kind !== 'jz') {
-        const tZ = platform.tZixue || CFG.targetHours;
-        if (estZixueTotal(registry()) >= tZ) { log('自学已达标，本窗口收工不再续课'); closeSelf(); return; }
+    if (platform && kind) {
+      const tabs = registry(), rsv = reservations();
+      const q = computeQuotas(tabs);
+      if (window.opener) {
+        const others = countKind(tabs, rsv, kind); // pending已清，本窗口不在计数内
+        if (q[kind] <= 0 || others >= q[kind]) {
+          log((kind === 'jz' ? '集中培训' : '自学') + '名额调整为 ' + q[kind] +
+              '（当前 ' + others + ' 个），本窗口收工');
+          closeSelf();
+          return;
+        }
       } else {
-        const tJ = platform.tJizhong || CFG.targetJizhong;
-        if (estJizhongTotal(registry()) >= tJ) { log('集中培训已达标，本窗口收工不再续课'); closeSelf(); return; }
+        // 手动窗口不能脚本关闭，用达标闸门兜底
+        if (kind !== 'jz' && estZixueTotal(tabs) >= ((platform && platform.tZixue) || CFG.targetHours)) {
+          log('自学已达标，本窗口停止续课'); return;
+        }
+        if (kind === 'jz' && estJizhongTotal(tabs) >= ((platform && platform.tJizhong) || CFG.targetJizhong)) {
+          log('集中培训已达标，本窗口停止续课'); return;
+        }
       }
     }
     const jzId = kind === 'jz'
@@ -1107,26 +1487,28 @@
     pop.then(item => {
       lastNavAt = Date.now();
       if (item) {
-        reserveCourse(item.id);
         pending = { id: item.id, hours: item.hours, sig: 'id:' + item.id, ts: Date.now(), kind: jzId ? 'jz' : 'zx' };
         sstore.set('pending', pending);
+        // 预占转正式：保留 taken 锁覆盖"换课导航→新页面上报心跳"的空档（配合 countKind 去重）
+        store.set('rsv_' + item.id, { kind: jzId ? 'jz' : 'zx', ts: Date.now(), taken: true });
         log('换一门：' + item.title.slice(0, 15) + '（' + item.hours + ' 学时）');
         location.hash = '#/detail/' + item.id;
       } else {
-        // 集中培训的班刷完：关窗释放（调度页会自动换班补窗），不要漂到自学列表页白刷
-        if (jzId) { log('本班课程已刷完，交给专题班调度换班，本窗口关闭'); closeSelf(); return; }
+        if (jzId) { log('本班课程已刷完，交给调度员换班补窗，本窗口关闭'); closeSelf(); return; }
         log('队列已空，回列表页自选');
         location.hash = '#/list/1';
       }
     }).catch(() => { if (jzId) { closeSelf(); return; } location.hash = '#/list/1'; });
   }
 
-  /* ================= 列表页 ================= */
+  /* ================= 21. 列表页 ================= */
   let listWaitSince = 0;
   let lastListHash = '';
   let idleUntil = 0;
 
   function goIdle(why) {
+    lastIdleWhy = why;   // v0.9.3：闲置原因可见化（进心跳/诊断/面板，不再只埋在日志里）
+    if (reapIdleSelf(why)) return;   // v0.9.2：池子已超编，空闲窗口直接收工，不再无限待机
     idleUntil = Date.now() + CFG.idleRetryMs;
     listWaitSince = 0;
     log(why + '，待机 ' + CFG.idleRetryMs / 1000 + ' 秒后重试');
@@ -1136,10 +1518,10 @@
     if (Date.now() - lastNavAt < CFG.navCooldownMs) return;
     if (location.hash !== lastListHash) { lastListHash = location.hash; listWaitSince = 0; }
 
-    // 自学赛道达标闸门：自学已满的窗口在课程中心列表页直接待机，不再选课
+    // 自学配额闸门：自学名额为0的窗口在课程中心列表页直接待机
     if (platform) {
-      const tZ = platform.tZixue || CFG.targetHours;
-      if (estZixueTotal(registry()) >= tZ) { goIdle('自学已达标'); return; }
+      const q = computeQuotas(registry());
+      if (q.zx <= 0) { goIdle('自学名额为0（达标或配额全给集中培训）'); return; }
     }
 
     const scores = $all('.studyScore');
@@ -1150,7 +1532,8 @@
     }
     listWaitSince = 0;
 
-    const locks = lockedSigs(registry());
+    const bad = badIds();
+    const locks = lockedSigs(registry(), reservations());
     const candidates = [];
     for (const score of scores) {
       let card = score, hop = 0;
@@ -1160,12 +1543,12 @@
       }
       const cardText = text(card);
       if (/已完成|100%/.test(cardText)) continue;
-      // 必须拿到课程id：平台的卡片点击是"新开标签页"，脚本不能盲点（会无限开窗口），改用本页hash直达
       const id = cardCourseId(score);
       if (!id) continue;
       const sig = 'id:' + id;
       if (doneIds.includes(id)) continue;
       if (doneSigs.includes(sig)) continue;
+      if (bad[id]) continue;
       if (locks.includes(sig)) continue;
       candidates.push({ sig, id, hours: parseFloat(text(score)) || 0 });
     }
@@ -1178,29 +1561,53 @@
         clickEl(nextBtn, '翻页');
         return;
       }
-      goIdle('没有可选课程（' + scores.length + ' 张卡片均已学完或被其他标签锁定）');
+      goIdle('没有可选课程（' + scores.length + ' 张卡片均已学完或被锁定）');
       return;
     }
 
-    // 按 标签ID+课程签名 哈希排序：多标签天然岔开选课，配合锁双保险
     candidates.sort((a, b) => shash(a.sig + tabId) - shash(b.sig + tabId));
     const pick = candidates[0];
 
-    pending = { id: pick.id, hours: pick.hours, sig: pick.sig, ts: Date.now(), kind: 'zx' }; // 列表页只有课程中心（自学）
+    pending = { id: pick.id, hours: pick.hours, sig: pick.sig, ts: Date.now(), kind: 'zx' };
     sstore.set('pending', pending);
     heartbeat(); // 立刻上锁
     lastNavAt = Date.now();
     log('选中课程（' + pick.hours + ' 学时，候选 ' + candidates.length + '/' + scores.length + '），本页直达详情');
-    // 关键：不用卡片点击（平台是新开窗口），用hash在本页内跳转
     location.hash = '#/detail/' + pick.id;
   }
 
-  /* ================= 悬浮面板（Shadow DOM，免疫页面CSS与CSP内联样式限制） ================= */
+  /* ---- v0.9.3 搁浅救援 ----
+   * tick 的页面路由只覆盖 /play/、/detail/、/list、/workshop、/portal/。
+   * 窗口一旦被 SPA 弹到别的地方（错误路由如 /hf/#/401、详情页课程失效后的停留页等），
+   * 没有任何分支命中 → 不选课、不导航、不关闭，永远搁浅（20:25 诊断：6 个工位全这么死掉的，
+   * 调度员又被"池子已满"挡住不补窗 → 满池空转，系统死寂）。
+   * 连续搁浅超过 rescueAfterMs → 导航回课程中心列表页，让 handleList 接手。
+   * 控制页（/portal/、/workshop/）不救——那是调度员席位和用户操作区。 */
+  function gotoList() {
+    lastNavAt = Date.now();
+    if (location.pathname.includes('/course/')) location.hash = '#/list/1';
+    else location.href = 'https://u.ccb.com/course/#/list/1';
+  }
+  function rescueStray() {
+    if (pending || !running) return;
+    if (location.pathname.includes('/portal/')) return;
+    if (location.pathname.includes('/workshop/')) return;
+    const h = location.hash;
+    if (h.includes('/play/') || h.includes('/detail/') || h.includes('/list')) return; // 任务页有各自处理器
+    if (Date.now() - bornAt < CFG.rescueAfterMs) return;        // 刚加载，可能还在跳转中
+    if (Date.now() - lastRescueAt < CFG.rescueAfterMs) return;  // 救援冷却，防循环
+    lastRescueAt = Date.now();
+    lastIdleWhy = '页面搁浅（' + (location.pathname + h).slice(0, 40) + '），导航回列表页';
+    log(lastIdleWhy);
+    gotoList();
+  }
+
+  /* ================= 22. 悬浮面板（Shadow DOM） ================= */
   const PANEL_CSS = `
     .box { position: fixed; right: 12px; bottom: 12px; z-index: 2147483647;
       background: rgba(20, 20, 30, 0.94); color: #dfe6ee;
       font: 12px/1.6 Menlo, Consolas, monospace;
-      padding: 10px 12px; border-radius: 8px; min-width: 270px;
+      padding: 10px 12px; border-radius: 8px; min-width: 280px;
       box-shadow: 0 2px 12px rgba(0,0,0,.5); }
     .title { font-weight: bold; margin-bottom: 4px; color: #ffffff; }
     .row { margin: 1px 0; }
@@ -1218,6 +1625,8 @@
     .toggle { margin-top: 6px; width: 100%; padding: 4px; }
     .openbtn { margin-top: 4px; width: 100%; padding: 4px; background: #1d4ed8; border-color: #2563eb; color: #fff; }
     .openbtn:hover { background: #2563eb; }
+    .diagbtn { margin-top: 4px; width: 100%; padding: 4px; background: #374151; border-color: #4b5563; color: #cbd5e1; }
+    .diagbtn:hover { background: #475569; }
     .oc { background: #2d3748; color: #e2e8f0; border: 1px solid #4a5568;
       border-radius: 4px; width: 46px; text-align: center; font: 12px Menlo, Consolas, monospace; }
   `;
@@ -1238,6 +1647,166 @@
         return 'style-tag';
       } catch (e2) { return 'failed'; }
     }
+  }
+
+  /* ================= 22.5 诊断报告（真实环境排障用） =================
+   * 面板"导出诊断报告"按钮：把版本、窗口池快照、配额、看门狗状态、学时、最近日志
+   * 打包成 JSON，同时下载文件 + 复制到剪贴板 + 打印到控制台。
+   * 出现"窗口数不对/某类不刷/卡加载"时，跑 5 分钟后导出一份发我即可定位。 */
+  function buildDiag() {
+    const tabs = registry(), rsv = reservations();
+    const v = getVideo();
+    const q = computeQuotas(tabs);
+    const lease = store.get('sched', null);
+    return {
+      version: VERSION,
+      exportedAt: new Date().toISOString(),
+      url: location.href,
+      tabId: tabId,
+      bootId: bootId,
+      isTop: window === window.top,
+      cfg: {
+        openCount: openCount, rate: rate, running: running,
+        targetHours: CFG.targetHours, targetJizhong: CFG.targetJizhong,
+        maxRunMinutes: CFG.maxRunMinutes, autoReplenish: CFG.autoReplenish,
+      },
+      flags: {
+        authDead: store.get('authDead', 0),
+        idleUntil: idleUntil || 0,
+        completedAt: completedAt || 0,
+        listWaitSince: listWaitSince || 0,
+        runStartedAt: store.get('runStartedAt', 0),
+      },
+      // 关键：伪装生效后 hidden 应为 false、visibilityState 应为 'visible'（后台标签也一样）
+      visibility: {
+        documentHidden: document.hidden,
+        visibilityState: document.visibilityState,
+        hasFocus: document.hasFocus(),
+      },
+      page: {
+        hasVideoEl: !!v,
+        courseId: courseIdFromHash(),
+        isWsDetail: onWsDetail(),
+      },
+      video: v ? {
+        currentTime: Math.round(v.currentTime * 100) / 100,
+        duration: Math.round(v.duration * 100) / 100,
+        paused: v.paused,
+        readyState: v.readyState,
+        networkState: v.networkState,
+        playbackRate: v.playbackRate,
+        muted: v.muted,
+        volume: v.volume,
+        error: v.error ? (v.error.code + ':' + v.error.message) : null,
+        src: (v.currentSrc || v.src || '').slice(0, 120),
+      } : null,
+      watchdog: {
+        noVideoSince: noVideoSince || 0,
+        notReadySince: notReadySince || 0,
+        stallStage: stallStage || 0,
+        lastCt: lastCt,
+        lastCtAt: lastCtAt || 0,
+        reloads: sstore.get('reloads', null),
+      },
+      platform: platform,
+      quotas: q,
+      counts: {
+        tabsAlive: Object.keys(tabs).length,
+        idle: idleTabCount(tabs),
+        jz: countKind(tabs, rsv, 'jz'),
+        zx: countKind(tabs, rsv, 'zx'),
+        incoming: incomingCount(),
+        poolTotal: poolTotal(tabs, rsv),
+        openCount: openCount,
+      },
+      reservations: rsv,
+      badIds: badIds(),
+      done: { ids: (doneIds || []).length, sigs: (doneSigs || []).length },
+      // v0.9.3：每个标签的页面与闲置原因——"窗口在干嘛、为什么闲着"一眼可见，
+      // 不用再靠猜（20:25 报告 6 个工位全闲，缺的就是这几个字段）
+      tabs: Object.keys(tabs).map(k => ({
+        tab: k, kind: tabs[k].kind || null, sig: tabs[k].sig || null,
+        role: tabs[k].role || 'worker',
+        url: tabs[k].url || null, idleWhy: tabs[k].idleWhy || null,
+        idleForMs: tabs[k].idleSince ? Date.now() - tabs[k].idleSince : null,
+        zHours: tabs[k].zHours || 0, jHours: tabs[k].jHours || 0,
+        courses: tabs[k].courses || 0, ageMs: Date.now() - (tabs[k].ts || 0),
+      })),
+      // v0.9.3：两类课程队列余量（缓存口径）与集中队列空标记
+      queues: (() => {
+        const zxq = store.get('queue', { items: [] });
+        const lastWsId = store.get('lastWsId', '');
+        const wsq = lastWsId ? store.get('wsq_' + lastWsId, null) : null;
+        return {
+          zxCached: (zxq.items || []).length,
+          wsId: lastWsId || null,
+          wsName: wsq && wsq.name ? wsq.name : null,
+          wsCached: wsq && wsq.items ? wsq.items.length : null,
+          jzEmptySince: store.get('jzEmptyAt', 0) || null,
+        };
+      })(),
+      // v0.9.3：停机结论——脚本自己判断"现在停着是因为什么"，排障不用猜
+      stall: (() => {
+        if (store.get('authDead', 0)) return '登录失效（重新登录后自动恢复）';
+        if (!running) return '已暂停（点面板"开始"）';
+        if (countKind(tabs, rsv, 'jz') + countKind(tabs, rsv, 'zx') > 0) return null; // 有窗在刷，正常
+        if (q.jz + q.zx <= 0) return '两类学时均已达标';
+        if (poolTotal(tabs, rsv) >= openCount && idleTabCount(tabs) > 0) {
+          return '满池空转：工位被闲置窗口占满且无窗在刷（翻新/搁浅救援会自愈）';
+        }
+        return '补给中（队列拉取或选课失败重试）';
+      })(),
+      sched: {
+        holder: lease ? lease.tabId : null,
+        leaseAgeMs: lease ? Date.now() - lease.ts : null,
+        iAmHolder: !!lease && lease.tabId === tabId,
+        canScheduleHere: canScheduleHere(),
+      },
+      logs: logs.slice(),
+    };
+  }
+  // 供控制台手动调用：window.__phDiag()
+  try { window.__phDiag = buildDiag; } catch (e) {}
+
+  function copyText(s) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = s;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch (e) { return false; }
+  }
+  function exportDiag(withDownload) {
+    let text;
+    try {
+      text = JSON.stringify(buildDiag(), null, 2);
+    } catch (e) {
+      log('诊断导出失败：' + e.message);
+      return;
+    }
+    console.log('[播放助手] 诊断报告:\n' + text);
+    log('诊断报告已导出（控制台/剪贴板' + (withDownload ? '/下载文件' : '') + '）');
+    let copied = copyText(text);
+    if (!copied && navigator.clipboard) {
+      navigator.clipboard.writeText(text).then(() => {}, () => {});
+      copied = true;
+    }
+    if (withDownload) {
+      try {
+        const a = document.createElement('a');
+        a.href = 'data:application/json;charset=utf-8,' + encodeURIComponent(text);
+        a.download = 'ph-diag-' + tabId + '-' + Date.now() + '.json';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      } catch (e) {}
+    }
+    if (!copied) log('剪贴板复制失败，请从控制台复制');
   }
 
   let panelEls = null;
@@ -1264,10 +1833,13 @@
       '<div class="row"><span class="lbl">集中培训: </span><span class="val" data-p="jz"></span></div>' +
       '<div class="row"><span class="lbl">网络自学: </span><span class="val" data-p="zx"></span></div>' +
       '<div class="row"><span class="lbl">还差: </span><span class="lack" data-p="lack"></span></div>' +
+      '<div class="row"><span class="lbl">窗口配额: </span><span class="val" data-p="quota"></span></div>' +
+      '<div class="row"><span class="lbl">闲置/队列: </span><span class="val" data-p="idlewhy"></span></div>' +
       '<div class="row"><span class="lbl">窗口数: </span><input class="oc" data-p="oc" type="number" min="1" max="10" step="1"> <span class="lbl">（1~10，全局同步）</span></div>' +
       '<div class="log" data-p="log"></div>' +
       '<button class="toggle" data-a="toggle"></button>' +
-      '<button class="openbtn" data-a="open"></button>';
+      '<button class="openbtn" data-a="open"></button>' +
+      '<button class="diagbtn" data-a="diag">导出诊断报告（排障用）</button>';
     shadow.appendChild(box);
 
     panelEls = {
@@ -1282,6 +1854,8 @@
       jz: box.querySelector('[data-p=jz]'),
       zx: box.querySelector('[data-p=zx]'),
       lack: box.querySelector('[data-p=lack]'),
+      quota: box.querySelector('[data-p=quota]'),
+      idlewhy: box.querySelector('[data-p=idlewhy]'),
       log: box.querySelector('[data-p=log]'),
       toggle: box.querySelector('[data-a=toggle]'),
       openbtn: box.querySelector('[data-a=open]'),
@@ -1293,6 +1867,7 @@
       if (a === 'rate-') setRate(rate - 0.5);
       if (a === 'rate+') setRate(rate + 0.5);
       if (a === 'open') multiOpen();
+      if (a === 'diag') exportDiag(true);
     });
     panelEls.oc.addEventListener('change', e => {
       let n = Math.round(parseInt(e.target.value, 10));
@@ -1324,18 +1899,34 @@
                  hash.includes('/list') ? '列表页' :
                  location.pathname.includes('/portal/') ? '门户首页' : '其他';
     const v = getVideo();
-    const tabs = registry();
+    const tabs = registry(), rsv = reservations();
     const total = totalStats(tabs);
+    const q = computeQuotas(tabs);
     const tJ = (platform && platform.tJizhong) || CFG.targetJizhong;
     const tZ = (platform && platform.tZixue) || CFG.targetHours;
-    panelEls.state.textContent = running ? (Date.now() < idleUntil ? '💤 待机' : '▶ 运行中') : '⏸ 已暂停';
-    panelEls.state.className = running ? 'ok' : 'warn';
+    const authDead = store.get('authDead', 0);
+    // v0.9.3：识别"满池空转"——running 但一个窗都没在刷、工位还全被占着
+    const playing = countKind(tabs, rsv, 'jz') + countKind(tabs, rsv, 'zx');
+    panelEls.state.textContent = authDead ? '🔒 登录失效' :
+      !running ? '⏸ 已暂停' :
+      playing === 0 && poolTotal(tabs, rsv) >= openCount ? '💤 满池空转（无窗在刷）' :
+      (Date.now() < idleUntil ? '💤 待机' : '▶ 运行中');
+    panelEls.state.className = running && !authDead ? 'ok' : 'warn';
     panelEls.tab.textContent = tabId + ' · 并行 ' + total.count + ' 个标签';
     panelEls.page.textContent = page;
-    panelEls.video.textContent = v && v.duration > 0
-      ? Math.round(v.currentTime) + 's / ' + Math.round(v.duration) + 's (' +
-        Math.round(v.currentTime / v.duration * 100) + '%)' + (v.paused ? ' 已暂停' : ' 播放中')
-      : '无视频';
+    let vText = '无视频';
+    if (v) {
+      vText = v.duration > 0
+        ? Math.round(v.currentTime) + 's / ' + Math.round(v.duration) + 's (' +
+          Math.round(v.currentTime / v.duration * 100) + '%)' + (v.paused ? ' 已暂停' : ' 播放中')
+        : '加载中';
+      // 看门狗状态可视化
+      if (notReadySince) vText += ' · 未就绪' + Math.round((Date.now() - notReadySince) / 1000) + 's';
+      else if (stallStage > 0 && lastCtAt) vText += ' · 停滞' + Math.round((Date.now() - lastCtAt) / 1000) + 's';
+    } else if (noVideoSince) {
+      vText = '等待视频元素 ' + Math.round((Date.now() - noVideoSince) / 1000) + 's';
+    }
+    panelEls.video.textContent = vText;
     panelEls.rate.textContent = rate;
     panelEls.actualRate.textContent = v ? v.playbackRate : '-';
     panelEls.stats.textContent = stats.courses + ' 门 · 自学' + stats.zHours + '/集中' + stats.jHours +
@@ -1349,19 +1940,33 @@
     panelEls.lack.textContent = platform
       ? '集中 ' + Math.max(0, tJ - estJizhongTotal(tabs)).toFixed(2) + ' · 自学 ' + Math.max(0, tZ - zxEst).toFixed(2)
       : '（登录后自动读取）';
+    panelEls.quota.textContent = platform
+      ? '集中 ' + countKind(tabs, rsv, 'jz') + '/' + q.jz + ' · 自学 ' + countKind(tabs, rsv, 'zx') + '/' + q.zx +
+        '（在刷+预占 / 配额）'
+      : '读取中…';
+    // v0.9.3：闲置原因 + 队列余量可见化（"脚本没反应了"类问题的第一现场）
+    if (pending) {
+      panelEls.idlewhy.textContent = '本窗口在刷课';
+    } else {
+      const parts = [];
+      if (lastIdleWhy) parts.push(lastIdleWhy);
+      parts.push('自学队列剩' + (store.get('queue', { items: [] }).items || []).length);
+      const jzEmptyAt = store.get('jzEmptyAt', 0);
+      if (jzEmptyAt && Date.now() - jzEmptyAt < 3600000) parts.push('集中队列空（需报名新专题班）');
+      panelEls.idlewhy.textContent = parts.join(' · ');
+    }
     panelEls.log.textContent = logs.slice(-3).join('\n');
     panelEls.toggle.textContent = running ? '暂停（全局）' : '开始（全局）';
     panelEls.openbtn.textContent = onWsDetail()
       ? '一键多开本班（' + openCount + '个窗口）'
-      : (platform && zxEst >= tZ && estJizhongTotal(tabs) < tJ
-          ? '一键多开刷集中·因自学已满（' + openCount + '个窗口）'
-          : '一键多开刷课（' + openCount + '个窗口）');
-    if (!panelEls.oc.matches(':focus')) panelEls.oc.value = openCount; // 输入中不打扰
+      : '一键多开刷课（' + openCount + '个窗口，按缺口比例分配）';
+    if (!panelEls.oc.matches(':focus')) panelEls.oc.value = openCount;
   }
 
   function setRunning(val) {
     running = val;
     store.set('running', val);
+    if (val && !store.get('runStartedAt', 0)) store.set('runStartedAt', Date.now()); // 总时长上限计时起点
     completedAt = 0;
     listWaitSince = 0;
     idleUntil = 0;
@@ -1376,9 +1981,15 @@
     renderPanel();
   }
 
-  /* ================= 主循环 ================= */
+  /* ================= 23. 主循环 ================= */
   let errCount = 0;
+  let lastTickAt = Date.now();
   function tick() {
+    const now = Date.now();
+    // 冻结检测：系统节能可能把整个标签冻住，恢复时记日志（便于排查"窗口失效"）
+    if (now - lastTickAt > 20000) log('标签疑似被系统冻结 ' + Math.round((now - lastTickAt) / 1000) + 's，已恢复');
+    lastTickAt = now;
+
     // 同步全局开关和倍速（其他标签页改动后，本标签1秒内生效）
     const r = store.get('running', false);
     if (r !== running) {
@@ -1390,27 +2001,56 @@
     if (rt !== rate) { rate = rt; lockedVideo = null; log('倍速同步为 ' + rate + 'x'); }
     const oc = store.get('openCount', CFG.openCount);
     if (oc !== openCount) { openCount = oc; }
-    // 残留选课锁清理：不在课程页却挂着pending超过60秒 → 清除（否则会堵住自动补给）
-    if (pending && !/detail|play/.test(location.hash) && Date.now() - (pending.ts || 0) > 60000) {
+
+    // 登录失效：全局暂停，面板提示（重新登录后学时接口会通，authDead 自动解除）
+    if (store.get('authDead', 0) && running) {
+      setRunning(false);
+      log('登录已失效，全局暂停。请重新登录后再点开始');
+    }
+    // 总时长上限
+    if (CFG.maxRunMinutes > 0 && running) {
+      const started = store.get('runStartedAt', 0);
+      if (started && now - started > CFG.maxRunMinutes * 60000) {
+        log('已达全局运行时长上限（' + CFG.maxRunMinutes + ' 分钟），自动停止');
+        setRunning(false);
+      }
+    }
+
+    // 残留选课锁清理：不在课程页却挂着pending超过60秒 → 清除
+    if (pending && !/detail|play/.test(location.hash) && now - (pending.ts || 0) > 60000) {
       log('清理残留选课锁（' + (pending.sig || '') + '）');
       pending = null; sstore.set('pending', null);
     }
     renderPanel();
-    heartbeat(); // 即使暂停也上报心跳，保持注册表准确
-    // 学时API轮询（暂停时也轮询，保证面板数据新鲜）
-    if (Date.now() - lastApiPoll > CFG.hoursPollMs) {
-      lastApiPoll = Date.now();
+    /* v0.9.3 心跳降频 + 超编自收割 + 满池闲置翻新：
+     * 有课在刷的标签每秒上报（配额计数要准）；空闲标签降到 idleBeatMs。
+     * 旧版所有标签都每秒写一次 localStorage——148 个空闲标签就是 148 次/秒的
+     * 同源存储写入竞争，这是"多窗口并行时整机卡顿"的直接原因之一。
+     * 自收割/翻新每 idleBeatMs 检查一次：脚本开的空闲窗口发现池子超编、
+     * 或满池闲置超过 idleRecycleMs，就关掉自己把名额还给调度员。 */
+    if (pending) idleSince = 0;                        // v0.9.3：连续无课计时
+    else if (!idleSince) idleSince = now;
+    const beatDue = !!pending || (now - lastBeatAt >= CFG.idleBeatMs);
+    if (beatDue) { heartbeat(); lastBeatAt = now; }
+    if (!pending && now - lastReapAt >= CFG.idleBeatMs) {
+      lastReapAt = now;
+      reapIdleSelf('周期检查');
+    }
+    if (now - lastApiPoll > CFG.hoursPollMs) {
+      lastApiPoll = now;
       fetchPlatformHours();
     }
     if (!running) return;
     try {
       handlePopups();
-      maybeReplenish(registry()); // 空闲标签自动补给窗口（待机中也补给，帮助脱困）
-      if (Date.now() < idleUntil) return; // 待机中
-      if (location.pathname.includes('/portal/')) readPlatformHoursFromDom(); // API失败时的回退
+      handleErrorToasts();
+      ensurePool(); // 窗口池调度（待机中也参与，帮助脱困）
+      rescueStray(); // v0.9.3：搁浅在非任务页的窗口导航回列表页（满池空转的死锁出口）
+      if (now < idleUntil) return;
+      if (location.pathname.includes('/portal/')) readPlatformHoursFromDom();
       const path = location.pathname + location.hash;
       if (path.includes('/workshop/')) {
-        handleWorkshop().catch(e => log('专题班异常: ' + e.message)); // 专题班控制器（集中培训）
+        handleWorkshop().catch(e => log('专题班异常: ' + e.message));
       } else if (location.hash.includes('/play/')) {
         handlePlay();
       } else if (location.hash.includes('/detail/')) {
@@ -1429,9 +2069,9 @@
     }
   }
 
-  /* ================= 节拍驱动 ================= */
+  /* ================= 24. 节拍驱动 ================= */
   // 优先 Web Worker：后台静音标签的 setInterval 会被Chrome节流成1分钟一次，
-  // Worker定时器不受此限制，保证"实时盯着视频有没有暂停"。CSP拦截时降级。
+  // Worker定时器不受此限制。CSP拦截时降级。
   let driver = 'setInterval(降级)';
   try {
     const w = new Worker(URL.createObjectURL(new Blob(
